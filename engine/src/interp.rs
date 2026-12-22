@@ -919,9 +919,10 @@ impl<'a> Render<'a> {
             let l = std::mem::replace(&mut self.layer, prev);
             self.blit_layer(&l, alpha);
         } else {
-            // Celda única a resolución de dispositivo, muestreada con módulo. Las pequeñas se
-            // pintan más grandes y cada píxel promedia la zona exacta que cubre.
-            let fine = cw.min(ch) < 16. && pm.0[1].abs() < 1e-9 * sx && pm.0[2].abs() < 1e-9 * sy;
+            // Celda única a resolución de dispositivo, muestreada con módulo. Las diminutas y
+            // las que llevan otros mosaicos dentro se pintan más grandes, y cada píxel promedia la zona exacta que cubre.
+            let nested = || res.as_deref().is_some_and(|r| self.doc.get(r, "Pattern").dict().is_some_and(|d| !d.0.is_empty()));
+            let fine = cw.min(ch) < 16. && (cw.min(ch) < 4. || nested()) && pm.0[1].abs() < 1e-9 * sx && pm.0[2].abs() < 1e-9 * sy;
             let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c };
             let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
             let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
