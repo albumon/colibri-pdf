@@ -292,6 +292,9 @@ impl Cell_ {
             std::array::from_fn(|k| (p[k] * (1. - fx) + q[k] * fx) * (1. - fy) + (r[k] * (1. - fx) + s[k] * fx) * fy)
         };
         let (x, y) = (u - a * w, v - b * h);
+        if a == 0. && b == 0. {
+            return part(x, y);
+        }
         let (t, c, r, p) = (part(w, h), part(w, y), part(x, h), part(x, y));
         std::array::from_fn(|k| a * b * t[k] + a * c[k] + b * r[k] + p[k])
     }
@@ -852,7 +855,7 @@ impl<'a> Render<'a> {
         // Los rectángulos más finos que un píxel (filetes de tablas) no deben desvanecerse.
         if let Some(mut r) = is_rect(p, m) {
             for i in 0..2 {
-                if r[i + 2] - r[i] < 1. {
+                if r[i + 2] - r[i] < 1. && !self.rs.exact {
                     let c = (r[i] + r[i + 2]) / 2.;
                     let (a, w) = (c.floor(), (r[i + 2] - r[i]).max(0.75));
                     let c = c.clamp(a + w / 2., a + 1. - w / 2.);
@@ -872,8 +875,11 @@ impl<'a> Render<'a> {
             return;
         }
         self.rs.begin(self.gs.clip);
-        raster::stroke(&mut self.rs, p, m, &self.gs.line);
+        let fade = raster::stroke(&mut self.rs, p, m, &self.gs.line);
+        let sa = self.gs.sa;
+        self.gs.sa *= fade;
         self.paint_cur(false, true);
+        self.gs.sa = sa;
     }
     fn full(&mut self) {
         let r = self.gs.clip;
@@ -1018,7 +1024,9 @@ impl<'a> Render<'a> {
         let boxp = [Seg::M(bb[0], bb[1]), Seg::L(bb[2], bb[1]), Seg::L(bb[2], bb[3]), Seg::L(bb[0], bb[3]), Seg::Z];
         let (sx, sy) = (pm.0[0].hypot(pm.0[1]), pm.0[2].hypot(pm.0[3]));
         let (cw, ch) = ((xs * sx).abs(), (ys * sy).abs());
-        let direct = n <= 9 || cw * ch > 4e6;
+        let nested = || res.as_deref().is_some_and(|r| self.doc.get(r, "Pattern").dict().is_some_and(|d| !d.0.is_empty()));
+        let fine = cw.min(ch) < 16. && (cw.min(ch) < 4. || nested());
+        let direct = n <= 9 && !fine || cw * ch > 4e6;
         let nc = std::mem::replace(&mut self.nocolor, !colored);
         self.depth += 1;
         self.path.push(s.id.0);
@@ -1047,8 +1055,6 @@ impl<'a> Render<'a> {
         } else {
             // Celda única a resolución de dispositivo, muestreada con módulo. Las diminutas y
             // las que llevan otros mosaicos dentro se pintan más grandes, y cada píxel promedia la zona exacta que cubre.
-            let nested = || res.as_deref().is_some_and(|r| self.doc.get(r, "Pattern").dict().is_some_and(|d| !d.0.is_empty()));
-            let fine = cw.min(ch) < 16. && (cw.min(ch) < 4. || nested()) && pm.0[1].abs() < 1e-9 * sx && pm.0[2].abs() < 1e-9 * sy;
             let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c };
             let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
             let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
@@ -1080,7 +1086,10 @@ impl<'a> Render<'a> {
             let l = match hit {
                 Some(l) => l,
                 None => {
+                    let ex = self.rs.exact;
+                    self.rs.exact |= fine;
                     let l = cell_of(self);
+                    self.rs.exact = ex;
                     if key.0 > 0 {
                         self.hold(l.px.len() * if fine { 36 } else { 4 });
                         self.c.cells.borrow_mut().insert(key, l.clone());
@@ -1093,6 +1102,20 @@ impl<'a> Render<'a> {
             let q = inv.then(&to);
             let f = |y: i32, x0: i32, o: &mut [u32]| {
                 let (wf, hf) = (w as f64, h as f64);
+                if fine && (q.0[1].abs() > 1e-9 || q.0[2].abs() > 1e-9) {
+                    // Girado: 16 cajas pequeñas dentro del cuadrilátero que cubre cada píxel.
+                    let (eu, ev) = ((q.0[0].abs() + q.0[2].abs()) / 8., (q.0[1].abs() + q.0[3].abs()) / 8.);
+                    for (i, p) in o.iter_mut().enumerate() {
+                        let mut s = [0u32; 4];
+                        for k in 0..16 {
+                            let (u, v) = q.pt(x0 as f64 + i as f64 + (k % 4) as f64 / 4. + 0.125, y as f64 + (k / 4) as f64 / 4. + 0.125);
+                            let c = l.mean(u - eu, v - ev, u + eu, v + ev);
+                            s.iter_mut().enumerate().for_each(|(j, t)| *t += c >> (8 * j) & 255);
+                        }
+                        *p = pack((s[0] + 8) / 16, (s[1] + 8) / 16, (s[2] + 8) / 16, (s[3] + 8) / 16);
+                    }
+                    return;
+                }
                 if fine {
                     let (u, v) = q.pt(x0 as f64, y as f64);
                     let (du, dv) = (q.0[0], q.0[3]);
@@ -1282,7 +1305,9 @@ impl<'a> Render<'a> {
                 let (w, h) = ((bw * k).ceil().max(4.), (bh * k).ceil().max(4.));
                 let r = IRect::new(0, 0, w as i32, h as i32);
                 let to = Mat([w / bw, 0., 0., -h / bh, -b[0] * w / bw, b[3] * h / bh]);
+                let ex = std::mem::replace(&mut self.rs.exact, true);
                 let l = self.isolated(f, res, r, &to);
+                self.rs.exact = ex;
                 let m = Rc::new(Mips::new(Img { w: r.w(), h: r.h(), px: l.px, stencil: false }));
                 self.hold(r.w() * r.h() * 6);
                 self.c.forms.borrow_mut().insert(key, m.clone());

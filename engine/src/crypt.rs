@@ -419,8 +419,13 @@ impl Crypt {
             } else {
                 return Ok(None);
             };
-            return done(Aes::new(&ik).cbc_dec(&[0; 16], &enc));
+            if enc.len() < 32 {
+                return Err(());
+            }
+            return done(Aes::new(&ik).cbc_dec(&[0; 16], &enc[..32]));
         }
+        // Hasta la revisión 4 la clave sale de un MD5: 16 bytes como mucho.
+        let n = n.clamp(5, 16);
         let pad = |p: &[u8]| -> Vec<u8> { p.iter().chain(&PAD).take(32).copied().collect() };
         let user = |pw: &[u8]| -> Option<Vec<u8>> {
             let mut m = pad(pw);

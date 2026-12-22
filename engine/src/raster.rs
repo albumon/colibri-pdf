@@ -114,13 +114,15 @@ pub struct Raster {
     pub any: bool,
     /// Aristas acumuladas: el redondeo de millones de ellas deja un resto visible.
     edges: u32,
+    /// Grosor real, sin engordar a un píxel las líneas finas: para lo que luego se va a reducir.
+    pub exact: bool,
 }
 
 const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0 }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -355,12 +357,14 @@ pub struct Stroke {
 }
 
 /// Convierte el trazo en piezas convexas y las acumula en el rasterizador.
-pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
+/// Traza `p`. Devuelve la opacidad con que hay que pintarlo: menos de 1 si los guiones son tan
+/// cortos que solo se ve su proporción.
+pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let sc = m.scale().max(1e-9);
     {
         // Escala muy desigual y línea fina: trazar en píxeles con grosor uniforme.
         let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
-        if st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12 {
+        if !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12 {
             let q: Path = p
                 .iter()
                 .map(|s| match *s {
@@ -381,7 +385,9 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
     // Grosor mínimo de un píxel en cada eje principal.
     let (sx, sy) = ((m.0[0].hypot(m.0[1])).max(1e-9), (m.0[2].hypot(m.0[3])).max(1e-9));
     let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
-    hw = hw.max(0.5 / smin);
+    if !rs.exact {
+        hw = hw.max(0.5 / smin);
+    }
     let tol = TOL / sx.max(sy);
     // 1. Aplanar en espacio de usuario.
     let mut subs: Vec<(Vec<(f64, f64)>, bool)> = vec![];
@@ -424,7 +430,16 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
     let dsum: f64 = st.dash.iter().sum();
     // Con remates mucho mayores que los huecos la línea es continua.
     let solid = st.cap > 0 && st.dash.iter().all(|d| *d < hw * 0.2);
-    let dashed = !solid && !st.dash.is_empty() && dsum * sc > 0.05 && st.dash.iter().all(|d| *d >= 0.);
+    let valid = !solid && !st.dash.is_empty() && dsum > 0. && st.dash.iter().all(|d| *d >= 0.);
+    let dashed = valid && dsum * sc > 0.2;
+    let mut fade = 1.;
+    if valid && !dashed {
+        let n = st.dash.len();
+        let cap = if st.cap > 0 { 2. * hw } else { 0. };
+        // Con un número impar de tramos, pintado y hueco se alternan y quedan a medias.
+        let on: f64 = (0..2 * n).step_by(2).map(|i| st.dash[i % n]).sum();
+        fade = ((on + cap * n as f64) / (2. * dsum)).clamp(0., 1.);
+    }
     // Límites visibles en espacio de usuario para descartar guiones lejanos.
     let view = m.inv().map(|i| i.bbox([rs.r.x0 as f64, rs.r.y0 as f64, rs.r.x1 as f64, rs.r.y1 as f64]));
     let vis = view.map(|b| {
@@ -535,6 +550,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
             outline(rs, &seg, false, m, st, hw, tol, &vis);
         }
     }
+    fade
 }
 
 fn circle(c: (f64, f64), r: f64, m: &Mat, tol: f64) -> Vec<(f64, f64)> {
