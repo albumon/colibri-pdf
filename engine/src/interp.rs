@@ -139,6 +139,93 @@ struct GKey(u32, u32, [u32; 4], u8, u8);
 /// Dibuja un carácter con una fuente del sistema: 128×128, em de 96 px, origen (16, 96).
 pub type HostGlyph = fn(ch: u32, flags: u32, out: &mut [u8]) -> bool;
 
+/// Mosaicos dentro de mosaicos: en el navegador manda la pila de 4 MB.
+const MOSAICS: u32 = if cfg!(target_arch = "wasm32") { 40 } else { 200 };
+
+/// Lo que un grupo hereda de quien lo dibuja y puede verse en él.
+#[derive(PartialEq, Eq, Hash)]
+struct FKey(u32, u32, [u8; 3], [u8; 3], [u64; 2], u8, bool);
+/// Celda de mosaico: objeto, medidas, color (si no trae el suyo) y modo noche.
+#[derive(PartialEq, Eq, Hash)]
+struct CKey(u32, i32, i32, Option<[u8; 3]>, bool);
+/// Textura y sus reducciones sucesivas a la mitad.
+struct Mips(Vec<Img>);
+impl Mips {
+    fn new(i: Img) -> Mips {
+        let mut v = vec![i];
+        while v.last().unwrap().w > 1 || v.last().unwrap().h > 1 {
+            let a = v.last().unwrap();
+            let (w, h) = (a.w.div_ceil(2), a.h.div_ceil(2));
+            let mut px = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    let g = |x: usize, y: usize| a.px[y.min(a.h - 1) * a.w + x.min(a.w - 1)];
+                    let s = [g(2 * x, 2 * y), g(2 * x + 1, 2 * y), g(2 * x, 2 * y + 1), g(2 * x + 1, 2 * y + 1)];
+                    let rb = s.iter().map(|p| p & 0xff00ff).sum::<u32>() + 0x20002;
+                    let ag = s.iter().map(|p| p >> 8 & 0xff00ff).sum::<u32>() + 0x20002;
+                    px.push((rb >> 2 & 0xff00ff) | (ag << 6 & 0xff00ff00));
+                }
+            }
+            v.push(Img { w, h, px, stencil: false });
+        }
+        Mips(v)
+    }
+}
+/// Celda pintada y, si es pequeña, sus sumas acumuladas para promediar por área.
+struct Cell_ {
+    w: usize,
+    h: usize,
+    px: Vec<u32>,
+    sum: Vec<[f64; 4]>,
+}
+impl Cell_ {
+    fn new(w: usize, h: usize, px: Vec<u32>, sums: bool) -> Cell_ {
+        let mut sum = vec![];
+        if sums {
+            sum = vec![[0f64; 4]; (w + 1) * (h + 1)];
+            for y in 0..h {
+                let mut row = [0f64; 4];
+                for x in 0..w {
+                    let p = px[y * w + x];
+                    for (k, r) in row.iter_mut().enumerate() {
+                        *r += (p >> (8 * k) & 255) as f64;
+                    }
+                    let up = sum[y * (w + 1) + x + 1];
+                    sum[(y + 1) * (w + 1) + x + 1] = std::array::from_fn(|k| up[k] + row[k]);
+                }
+            }
+        }
+        Cell_ { w, h, px, sum }
+    }
+    /// Suma de la celda repetida sin fin sobre [0, u] × [0, v], en píxeles de celda.
+    fn upto(&self, u: f64, v: f64) -> [f64; 4] {
+        let (w, h) = (self.w as f64, self.h as f64);
+        let (a, b) = ((u / w).floor(), (v / h).floor());
+        let part = |x: f64, y: f64| -> [f64; 4] {
+            let (x, y) = (x.clamp(0., w), y.clamp(0., h));
+            let (i, j) = ((x as usize).min(self.w - 1), (y as usize).min(self.h - 1));
+            let (fx, fy) = (x - i as f64, y - j as f64);
+            let g = |i: usize, j: usize| &self.sum[j * (self.w + 1) + i];
+            let (p, q, r, s) = (g(i, j), g(i + 1, j), g(i, j + 1), g(i + 1, j + 1));
+            std::array::from_fn(|k| (p[k] * (1. - fx) + q[k] * fx) * (1. - fy) + (r[k] * (1. - fx) + s[k] * fx) * fy)
+        };
+        let (x, y) = (u - a * w, v - b * h);
+        let (t, c, r, p) = (part(w, h), part(w, y), part(x, h), part(x, y));
+        std::array::from_fn(|k| a * b * t[k] + a * c[k] + b * r[k] + p[k])
+    }
+    /// Color medio del rectángulo.
+    fn mean(&self, u0: f64, v0: f64, u1: f64, v1: f64) -> u32 {
+        // Cerca del origen, para no perder precisión en las restas.
+        let (du, dv) = ((u0 / self.w as f64).floor() * self.w as f64, (v0 / self.h as f64).floor() * self.h as f64);
+        let (u0, v0, u1, v1) = (u0 - du, v0 - dv, u1 - du, v1 - dv);
+        let (a, b, c, d) = (self.upto(u0, v0), self.upto(u1, v0), self.upto(u0, v1), self.upto(u1, v1));
+        let n = (u1 - u0) * (v1 - v0);
+        let f = |k: usize| ((a[k] + d[k] - b[k] - c[k]) / n + 0.5).clamp(0., 255.) as u32;
+        let al = f(3);
+        pack(f(0).min(al), f(1).min(al), f(2).min(al), al)
+    }
+}
+
 /// Cachés que sobreviven entre páginas y escalas.
 #[derive(Default)]
 pub struct Caches {
@@ -149,6 +236,12 @@ pub struct Caches {
     host: RefCell<HashMap<(char, u32), Option<Rc<Img>>>>,
     content: RefCell<Option<(usize, Rc<Vec<u8>>)>>,
     next_id: Cell<u32>,
+    /// Grupos diminutos muy repetidos: dibujos por formulario y texturas ya hechas.
+    seen: RefCell<HashMap<u32, u32>>,
+    forms: RefCell<HashMap<FKey, Rc<Mips>>>,
+    /// Celdas de mosaico ya pintadas.
+    cells: RefCell<HashMap<CKey, Rc<Cell_>>>,
+    held: Cell<usize>,
     pub host_fn: Cell<Option<HostGlyph>>,
 }
 const IMG_CACHE: usize = 96 << 20;
@@ -181,6 +274,8 @@ pub struct Render<'a> {
     cov: Vec<u8>,
     src: Vec<u32>,
     text: Option<Vec<TextChar>>,
+    /// Mosaicos abiertos en este momento.
+    path: Vec<u32>,
     page_area: f64,
 }
 
@@ -468,6 +563,7 @@ impl<'a> Render<'a> {
             cov: vec![0; r.w() + 1],
             src: vec![],
             text: None,
+            path: vec![],
             page_area: 0.,
         }
     }
@@ -767,7 +863,11 @@ impl<'a> Render<'a> {
             ys = bb[3] - bb[1];
         }
         let Some(inv) = pm.inv() else { return };
-        if self.depth > 8 || xs <= 0. || ys <= 0. {
+        // Un mosaico no puede contenerse a sí mismo.
+        if s.id.0 > 0 && self.path.contains(&s.id.0) {
+            return;
+        }
+        if self.depth > MOSAICS || !(xs > 0.) || !(ys > 0.) {
             return;
         }
         let u = inv.bbox([area.x0 as f64, area.y0 as f64, area.x1 as f64, area.y1 as f64]);
@@ -795,6 +895,7 @@ impl<'a> Render<'a> {
         let direct = n <= 9 || cw * ch > 4e6;
         let nc = std::mem::replace(&mut self.nocolor, !colored);
         self.depth += 1;
+        self.path.push(s.id.0);
         let old = self.gs.clone();
         if direct && n <= 4000 {
             // Pocas repeticiones: ejecutar el contenido tal cual sobre una capa.
@@ -818,32 +919,63 @@ impl<'a> Render<'a> {
             let l = std::mem::replace(&mut self.layer, prev);
             self.blit_layer(&l, alpha);
         } else {
-            // Celda única a resolución de dispositivo, muestreada con módulo.
-            let (w, h) = ((cw.round().max(1.)) as i32, (ch.round().max(1.)) as i32);
+            // Celda única a resolución de dispositivo, muestreada con módulo. Las pequeñas se
+            // pintan más grandes y cada píxel promedia la zona exacta que cubre.
+            let fine = cw.min(ch) < 16. && pm.0[1].abs() < 1e-9 * sx && pm.0[2].abs() < 1e-9 * sy;
+            let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c };
+            let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
+            let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
+            let hit = if s.id.0 > 0 { self.c.cells.borrow().get(&key).cloned() } else { None };
+            let cell_of = |me: &mut Self| -> Rc<Cell_> {
             let cell = IRect::new(0, 0, w, h);
             let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, 0., 0.]);
-            let prev = std::mem::replace(&mut self.layer, Layer::new(cell, 0));
-            let cov = std::mem::replace(&mut self.cov, vec![0; w as usize + 1]);
+            let prev = std::mem::replace(&mut me.layer, Layer::new(cell, 0));
+            let cov = std::mem::replace(&mut me.cov, vec![0; w as usize + 1]);
             // El BBox puede exceder el paso: pintar también los vecinos.
             let (a0, a1) = ((bb[0] / xs).floor() as i64, (bb[2] / xs).ceil() as i64 - 1);
             let (b0, b1) = ((bb[1] / ys).floor() as i64, (bb[3] / ys).ceil() as i64 - 1);
             for j in -b1.min(b0 + 4)..=-b0 {
                 for i in -a1.min(a0 + 4)..=-a0 {
-                    self.gs = old.clone();
-                    setup(&mut self.gs);
-                    self.gs.clip = cell;
+                    me.gs = old.clone();
+                    setup(&mut me.gs);
+                    me.gs.clip = cell;
                     let m = Mat([1., 0., 0., 1., i as f64 * xs, j as f64 * ys]).then(&to);
-                    self.gs.ctm = m;
-                    self.clip(&boxp, &m, false);
-                    self.sub(&content, res.as_deref(), m);
+                    me.gs.ctm = m;
+                    me.clip(&boxp, &m, false);
+                    me.sub(&content, res.as_deref(), m);
                 }
             }
+            me.gs = old.clone();
+            me.cov = cov;
+            let l = std::mem::replace(&mut me.layer, prev);
+            Rc::new(Cell_::new(w as usize, h as usize, l.px, fine))
+            };
+            let l = match hit {
+                Some(l) => l,
+                None => {
+                    let l = cell_of(self);
+                    if key.0 > 0 {
+                        self.hold(l.px.len() * if fine { 36 } else { 4 });
+                        self.c.cells.borrow_mut().insert(key, l.clone());
+                    }
+                    l
+                }
+            };
             self.gs = old;
-            self.cov = cov;
-            let l = std::mem::replace(&mut self.layer, prev);
+            let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, 0., 0.]);
             let q = inv.then(&to);
             let f = |y: i32, x0: i32, o: &mut [u32]| {
                 let (wf, hf) = (w as f64, h as f64);
+                if fine {
+                    let (u, v) = q.pt(x0 as f64, y as f64);
+                    let (du, dv) = (q.0[0], q.0[3]);
+                    let (v0, v1) = (v.min(v + dv), v.max(v + dv));
+                    for (i, p) in o.iter_mut().enumerate() {
+                        let u = u + du * i as f64;
+                        *p = l.mean(u.min(u + du), v0, u.max(u + du), v1);
+                    }
+                    return;
+                }
                 let wrap = |v: f64, m: f64| if v >= 0. && v < m { v } else { (v - m * (v / m).floor()).clamp(0., m - 1e-6) };
                 let (u, v) = q.pt(x0 as f64 + 0.5, y as f64 + 0.5);
                 let (mut u, mut v) = (wrap(u, wf), wrap(v, hf));
@@ -865,6 +997,7 @@ impl<'a> Render<'a> {
             self.paint(false, Source::Row(&f), alpha);
         }
         self.depth -= 1;
+        self.path.pop();
         self.nocolor = nc;
     }
     /// Ejecuta contenido anidado con su propia matriz base (la usan los patrones).
@@ -922,6 +1055,12 @@ impl<'a> Render<'a> {
                         || g.smask.is_some()
                         || (matches!(self.doc.get(x, "I"), Obj::Bool(true)) && res.is_some_and(|r| self.has_blend(r)))
                 });
+            let isolated = self.text.is_none()
+                && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "I"), Obj::Bool(true)) || !res.is_some_and(|r| self.has_blend(r)));
+            if isolated && self.form_texture(f, res, &ctm) {
+                self.gs = save;
+                return;
+            }
             let b = self.doc.data(f);
             self.depth += 1;
             if needs {
@@ -973,6 +1112,80 @@ impl<'a> Render<'a> {
             self.depth -= 1;
         }
         self.gs = save;
+    }
+    /// Un grupo aislado dibujado muchas veces a tamaño diminuto se pinta una vez, con de sobra
+    /// resolución, y se coloca como imagen reducida. Devuelve si lo ha hecho.
+    fn form_texture(&mut self, f: &Rc<Stream>, res: Option<&Dict>, ctm: &Mat) -> bool {
+        const TINY: f64 = 32.;
+        const SIDE: f64 = 128.;
+        let Some(b) = self.doc.nums(&f.dict, "BBox").filter(|b| b.len() == 4).map(|b| norm([b[0], b[1], b[2], b[3]])) else { return false };
+        let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
+        let (sx, sy) = (ctm.0[0].hypot(ctm.0[1]) * bw, ctm.0[2].hypot(ctm.0[3]) * bh);
+        let g = &self.gs;
+        if f.id.0 == 0 || !(sx.max(sy) <= TINY) || !(sx.min(sy) > 0.) || g.fill.pat.is_some() || g.stroke.pat.is_some() || !g.line.dash.is_empty() || g.font.is_some() || g.tr.is_some() {
+            return false;
+        }
+        // Las primeras veces se dibuja tal cual: lo normal en un documento es no pasar de ahí.
+        {
+            let mut seen = self.c.seen.borrow_mut();
+            let n = seen.entry(f.id.0).or_default();
+            *n += 1;
+            if *n <= 24 {
+                return false;
+            }
+        }
+        let l = &g.line;
+        let key = FKey(f.id.0, l.cap as u32 * 4 + l.join as u32, g.fill.rgb, g.stroke.rgb, [l.width.to_bits(), l.miter.to_bits()], self.nocolor as u8, self.night);
+        let hit = self.c.forms.borrow().get(&key).cloned();
+        let m = match hit {
+            Some(m) => m,
+            None => {
+                let k = SIDE / bw.max(bh);
+                let (w, h) = ((bw * k).ceil().max(4.), (bh * k).ceil().max(4.));
+                let r = IRect::new(0, 0, w as i32, h as i32);
+                let to = Mat([w / bw, 0., 0., -h / bh, -b[0] * w / bw, b[3] * h / bh]);
+                let l = self.isolated(f, res, r, &to);
+                let m = Rc::new(Mips::new(Img { w: r.w(), h: r.h(), px: l.px, stencil: false }));
+                self.hold(r.w() * r.h() * 6);
+                self.c.forms.borrow_mut().insert(key, m.clone());
+                m
+            }
+        };
+        // El nivel con entre una y dos muestras por píxel.
+        let mut lv = 0;
+        while lv + 1 < m.0.len() && m.0[lv + 1].w as f64 >= sx && m.0[lv + 1].h as f64 >= sy {
+            lv += 1;
+        }
+        let place = Mat([bw, 0., 0., bh, b[0], b[1]]).then(ctm);
+        let night = std::mem::replace(&mut self.night, false);
+        self.draw_img(&m.0[lv], &place, false, true);
+        self.night = night;
+        true
+    }
+    /// Pinta el contenido de un formulario sobre una capa propia transparente.
+    fn isolated(&mut self, f: &Rc<Stream>, res: Option<&Dict>, r: IRect, to: &Mat) -> Layer {
+        let save = self.gs.clone();
+        let prev = std::mem::replace(&mut self.layer, Layer::new(r, 0));
+        let cov = std::mem::replace(&mut self.cov, vec![0; r.w() + 1]);
+        let g = &mut self.gs;
+        (g.mask, g.smask, g.fa, g.sa, g.blend, g.clip, g.ctm) = (None, None, 1., 1., Blend::Normal, r, *to);
+        let b = self.doc.data(f);
+        self.depth += 1;
+        self.sub(&b, res, *to);
+        self.depth -= 1;
+        self.gs = save;
+        self.cov = cov;
+        std::mem::replace(&mut self.layer, prev)
+    }
+    /// Cuenta memoria retenida por texturas y celdas; al pasar de 64 MB se empieza de cero.
+    fn hold(&mut self, bytes: usize) {
+        let n = self.c.held.get() + bytes;
+        self.c.held.set(n);
+        if n > 64 << 20 {
+            self.c.forms.borrow_mut().clear();
+            self.c.cells.borrow_mut().clear();
+            self.c.held.set(bytes);
+        }
     }
     fn soft_mask(&mut self, d: &Dict) -> Option<Rc<Mask>> {
         let g = self.doc.get(d, "G");
