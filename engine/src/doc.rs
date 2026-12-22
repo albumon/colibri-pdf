@@ -20,6 +20,8 @@ impl Source for Vec<u8> {
     }
 }
 
+/// Tope de flujos de objetos descomprimidos en memoria.
+const OBJSTM: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 3 << 30 };
 const BLK: u64 = 1 << 16;
 const MAX_BLOCKS: usize = 256;
 
@@ -41,9 +43,15 @@ pub struct Doc {
     cache: RefCell<HashMap<u32, Obj>>,
     loading: RefCell<Vec<u32>>,
     objstm: RefCell<HashMap<u32, Rc<(Vec<u8>, Vec<(u32, usize)>)>>>,
+    /// Bytes retenidos en `objstm`.
+    held: Cell<usize>,
     pub trailer: RefCell<Rc<Dict>>,
     pub crypt: RefCell<Option<Crypt>>,
     pages: RefCell<Option<Rc<Vec<Obj>>>>,
+    /// Hitos en árboles muy hondos, para no bajar siempre desde la raíz.
+    marks: RefCell<Vec<Mark>>,
+    /// Atributos heredados de la última página encontrada bajando.
+    inh: RefCell<Option<(usize, Dict)>>,
     repaired: Cell<bool>,
     pub hidden_oc: RefCell<Vec<u32>>,
 }
@@ -53,6 +61,23 @@ pub enum OpenErr {
     NotPdf,
     Password,
     Unsupported,
+}
+
+/// Nodo del árbol de páginas al que ya se ha llegado: primera página, cuántas cubre y qué hereda.
+#[derive(Clone)]
+struct Mark {
+    first: usize,
+    count: usize,
+    node: Obj,
+    inh: Dict,
+}
+const HEREDA: [&str; 4] = ["MediaBox", "CropBox", "Rotate", "Resources"];
+
+enum Way {
+    Found(Obj),
+    /// Sin encontrar aún: quedan niveles por bajar.
+    Far,
+    Bad,
 }
 
 pub struct Page {
@@ -73,9 +98,12 @@ impl Doc {
             cache: Default::default(),
             loading: Default::default(),
             objstm: Default::default(),
+            held: Cell::new(0),
             trailer: Default::default(),
             crypt: Default::default(),
             pages: Default::default(),
+            marks: Default::default(),
+            inh: Default::default(),
             repaired: Cell::new(false),
             hidden_oc: Default::default(),
         };
@@ -418,6 +446,8 @@ impl Doc {
         self.cache.borrow_mut().clear();
         self.objstm.borrow_mut().clear();
         *self.pages.borrow_mut() = None;
+        self.marks.borrow_mut().clear();
+        *self.inh.borrow_mut() = None;
         let mut found: Vec<(u32, u64)> = vec![];
         let mut trailers: Vec<u64> = vec![];
         let n = self.src.len();
@@ -545,7 +575,14 @@ impl Doc {
             v.push((a as u32, first + o as usize));
         }
         let r = Rc::new((b, v));
-        self.objstm.borrow_mut().insert(n, r.clone());
+        let mut m = self.objstm.borrow_mut();
+        let held = self.held.get() + r.0.len() + r.1.len() * 16;
+        self.held.set(held);
+        if held > OBJSTM {
+            m.clear();
+            self.held.set(0);
+        }
+        m.insert(n, r.clone());
         Some(r)
     }
     pub fn load(&self, n: u32) -> Obj {
@@ -624,6 +661,17 @@ impl Doc {
     pub fn num_arr(&self, a: &[Obj]) -> Vec<f64> {
         a.iter().map(|o| self.resolve(o).num().unwrap_or(0.)).collect()
     }
+    /// Posición y longitud de un flujo que se puede leer directamente del archivo.
+    pub fn span(&self, s: &Stream) -> Option<(u64, u64)> {
+        match &s.data {
+            Data::File { off, .. } if self.crypt.borrow().is_none() => Some((*off, self.stream_len(s, *off))),
+            _ => None,
+        }
+    }
+    /// Lectura directa, sin pasar por la caché de bloques.
+    pub fn read_at(&self, off: u64, b: &mut [u8]) {
+        self.src.read(off, b)
+    }
     pub fn raw(&self, s: &Stream) -> Vec<u8> {
         match &s.data {
             Data::Mem(m) => m.to_vec(),
@@ -694,39 +742,105 @@ impl Doc {
         }
         let r = self.get(&self.root(), "Pages");
         let c = r.dict().and_then(|d| self.get(d, "Count").int()).unwrap_or(0);
-        // Un /Count verosímil evita recorrer el árbol al abrir.
-        if c > 0 && (c as u64) < self.src.len() / 20 && self.descend(c as usize - 1).is_some() {
+        // Un /Count verosímil evita recorrer el árbol al abrir. Se comprueba bajando a la última
+        // página, sin pasar de unos miles de niveles.
+        if c > 0 && (c as u64) < self.src.len() / 20 && !matches!(self.descend(c as usize - 1, 4096), Way::Bad) {
             return c as usize;
         }
         self.all_pages().len()
     }
-    /// Baja por el árbol usando /Count, sin visitar el resto de páginas.
-    fn descend(&self, mut i: usize) -> Option<Obj> {
-        let mut node = self.root().get("Pages")?.clone();
-        for _ in 0..64 {
-            let o = self.resolve(&node);
-            let d = o.dict()?;
+    /// Baja por el árbol usando /Count, sin visitar el resto de páginas ni límite de niveles.
+    fn descend(&self, i: usize, max: usize) -> Way {
+        let mut at = Mark { first: 0, count: usize::MAX, node: Obj::Null, inh: Dict::default() };
+        if let Some(m) = self.marks.borrow().iter().rev().find(|m| i >= m.first && i - m.first < m.count) {
+            at = m.clone();
+        }
+        if at.node.is_null() {
+            match self.root().get("Pages") {
+                Some(o) => at.node = o.clone(),
+                None => return Way::Bad,
+            }
+        }
+        // Un árbol sano no tiene más nodos que objetos el archivo: así acaban los ciclos.
+        let lim = self.xref.borrow().len() + 16;
+        for step in 0.. {
+            if step > lim {
+                return Way::Bad;
+            }
+            if step >= max {
+                return Way::Far;
+            }
+            let o = self.peek(&at.node);
+            let Some(d) = o.dict() else { return Way::Bad };
+            for k in HEREDA {
+                if let Some(v) = d.get(k).filter(|v| !v.is_null()) {
+                    at.inh.0.retain(|e| &*e.0 != k);
+                    at.inh.0.push((k.into(), v.clone()));
+                }
+            }
             let kids = self.get(d, "Kids");
-            let Some(k) = kids.arr() else { return (i == 0).then_some(node) };
+            let Some(k) = kids.arr() else {
+                if i != at.first {
+                    return Way::Bad;
+                }
+                *self.inh.borrow_mut() = Some((i, at.inh));
+                return Way::Found(at.node);
+            };
+            if step > 0 && step % 1024 == 0 {
+                let mut m = self.marks.borrow_mut();
+                if m.last().is_none_or(|m| m.first < at.first) && m.len() < 4096 {
+                    m.push(at.clone());
+                }
+            }
+            let total = self.get(d, "Count").int();
             // Tantos hijos como páginas: son todos hojas y no hace falta mirarlos uno a uno.
-            if k.len() > 8 && self.get(d, "Count").int() == Some(k.len() as i64) {
-                let kid = k.get(i)?.clone();
-                return self.resolve(&kid).dict().is_some_and(|d| !d.has("Kids")).then_some(kid);
+            if k.len() > 8 && total == Some(k.len() as i64) {
+                let Some(kid) = k.get(i - at.first).cloned() else { return Way::Bad };
+                if !self.peek(&kid).dict().is_some_and(|d| !d.has("Kids")) {
+                    return Way::Bad;
+                }
+                (at.first, at.count, at.node) = (i, 1, kid);
+                continue;
             }
             let mut next = None;
             for kid in k.iter() {
-                let ko = self.resolve(kid);
-                let Some(kd) = ko.dict() else { return None };
-                let c = if kd.has("Kids") { self.get(kd, "Count").int()?.max(0) as usize } else { 1 };
-                if i < c {
-                    next = Some(kid.clone());
+                let ko = self.peek(kid);
+                let Some(kd) = ko.dict() else { return Way::Bad };
+                let c = if kd.has("Kids") {
+                    match self.get(kd, "Count").int() {
+                        Some(c) => c.max(0) as usize,
+                        None => return Way::Bad,
+                    }
+                } else {
+                    1
+                };
+                if i - at.first < c {
+                    next = Some((kid.clone(), c));
                     break;
                 }
-                i -= c;
+                at.first += c;
             }
-            node = next?;
+            let Some((n, c)) = next else { return Way::Bad };
+            (at.node, at.count) = (n, c);
         }
-        None
+        Way::Bad
+    }
+    /// Como `resolve`, pero sin guardar el objeto: recorrer un árbol enorme no llena la caché.
+    fn peek(&self, o: &Obj) -> Obj {
+        if let Obj::Ref(n, _) = o {
+            if let Some(Ent::Stm(s, i)) = self.xref.borrow().get(*n as usize).copied() {
+                if !self.cache.borrow().contains_key(n) {
+                    if let Some(b) = self.load_objstm(s) {
+                        if let Some(e) = b.1.get(i as usize).filter(|e| e.0 == *n) {
+                            if let Some(o @ Obj::Dict(_)) = Lexer::new(&b.0, e.1).obj() {
+                                return o;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.resolve(o)
     }
     pub fn all_pages(&self) -> Rc<Vec<Obj>> {
         if let Some(p) = &*self.pages.borrow() {
@@ -734,25 +848,22 @@ impl Doc {
         }
         let mut v = vec![];
         let mut seen = std::collections::HashSet::new();
-        fn walk(d: &Doc, o: &Obj, v: &mut Vec<Obj>, seen: &mut std::collections::HashSet<u32>, depth: u32) {
-            if let Obj::Ref(n, _) = o {
+        // Pila propia: hay árboles con un millón de niveles.
+        let mut todo: Vec<Obj> = self.root().get("Pages").cloned().into_iter().collect();
+        while let Some(o) = todo.pop() {
+            if let Obj::Ref(n, _) = &o {
                 if !seen.insert(*n) {
-                    return;
+                    continue;
                 }
+            } else if todo.len() > 1 << 22 {
+                break;
             }
-            let r = d.resolve(o);
-            let Some(x) = r.dict() else { return };
-            match d.get(x, "Kids").arr() {
-                Some(k) if depth < 64 && !x.get("Type").is_some_and(|t| t.is_name("Page")) => {
-                    for k in k.iter() {
-                        walk(d, k, v, seen, depth + 1);
-                    }
-                }
-                _ => v.push(o.clone()),
+            let r = self.peek(&o);
+            let Some(x) = r.dict() else { continue };
+            match self.get(x, "Kids").arr() {
+                Some(k) if !x.get("Type").is_some_and(|t| t.is_name("Page")) => todo.extend(k.iter().rev().cloned()),
+                _ => v.push(o),
             }
-        }
-        if let Some(p) = self.root().get("Pages") {
-            walk(self, p, &mut v, &mut seen, 0);
         }
         if v.is_empty() && self.repaired.get() {
             // Sin árbol utilizable: reunir los objetos /Type /Page sueltos.
@@ -768,9 +879,13 @@ impl Doc {
     }
     fn page_obj(&self, i: usize) -> Option<Obj> {
         if let Some(p) = &*self.pages.borrow() {
+            *self.inh.borrow_mut() = None;
             return p.get(i).cloned();
         }
-        self.descend(i).or_else(|| self.all_pages().get(i).cloned())
+        match self.descend(i, usize::MAX) {
+            Way::Found(o) => Some(o),
+            _ => self.all_pages().get(i).cloned(),
+        }
     }
     /// Atributo heredable.
     pub fn inherit(&self, d: &Rc<Dict>, k: &str) -> Obj {
@@ -786,7 +901,15 @@ impl Doc {
         Obj::Null
     }
     pub fn page(&self, i: usize) -> Option<Page> {
-        let dict = self.resolve(&self.page_obj(i)?).dict()?.clone();
+        let mut dict = self.resolve(&self.page_obj(i)?).dict()?.clone();
+        // Lo heredado ya se conoce si se ha bajado hasta la página: no hay que volver a subir.
+        if let Some((_, h)) = self.inh.borrow().as_ref().filter(|h| h.0 == i) {
+            if h.0.iter().any(|e| !dict.has(&e.0)) {
+                let mut d = (*dict).clone();
+                h.0.iter().filter(|e| !dict.has(&e.0)).for_each(|e| d.0.push(e.clone()));
+                dict = Rc::new(d);
+            }
+        }
         let rect = |k: &str| {
             let v = self.inherit(&dict, k).arr().map(|a| self.num_arr(a))?;
             (v.len() >= 4).then(|| norm([v[0], v[1], v[2], v[3]])).filter(|r| (0.1..1e5).contains(&(r[2] - r[0])) && (0.1..1e5).contains(&(r[3] - r[1])))

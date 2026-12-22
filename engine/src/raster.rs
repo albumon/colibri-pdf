@@ -112,13 +112,15 @@ pub struct Raster {
     ymin: i32,
     ymax: i32,
     pub any: bool,
+    /// Aristas acumuladas: el redondeo de millones de ellas deja un resto visible.
+    edges: u32,
 }
 
 const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0 }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -134,6 +136,7 @@ impl Raster {
         self.ymin = i32::MAX;
         self.ymax = i32::MIN;
         self.any = false;
+        self.edges = 0;
     }
     #[inline(always)]
     fn add(&mut self, row: usize, x: usize, v: f32) {
@@ -167,6 +170,7 @@ impl Raster {
             y1 = h;
         }
         self.any = true;
+        self.edges += 1;
         let ys = y0 as i32;
         let ye = (y1.ceil() as i32).min(self.r.h() as i32);
         self.ymin = self.ymin.min(ys);
@@ -274,8 +278,12 @@ impl Raster {
         }
         let w = self.r.w();
         let st = w + 2;
+        let eps = (self.edges as f32 * 4e-9).min(0.02);
         let conv = |v: f32| -> u8 {
             let v = v.abs();
+            if v < eps {
+                return 0;
+            }
             let v = if evenodd {
                 let t = v % 2.;
                 if t > 1. { 2. - t } else { t }

@@ -45,25 +45,56 @@ impl Huff {
         Huff { fast, count, syms }
     }
 }
-struct Bits<'a> {
-    b: &'a [u8],
+/// Entrada comprimida: en memoria o por trozos.
+trait Feed {
+    fn all(&self) -> &[u8];
+    /// Trae más datos y descarta lo leído. En memoria no hace nada.
+    fn more(&mut self, _p: &mut usize) {}
+}
+impl Feed for &[u8] {
+    #[inline(always)]
+    fn all(&self) -> &[u8] {
+        self
+    }
+}
+struct Chunks<'a> {
+    buf: Vec<u8>,
+    next: &'a mut dyn FnMut(&mut Vec<u8>) -> bool,
+    end: bool,
+}
+impl Feed for Chunks<'_> {
+    #[inline(always)]
+    fn all(&self) -> &[u8] {
+        &self.buf
+    }
+    #[cold]
+    fn more(&mut self, p: &mut usize) {
+        if !self.end {
+            self.buf.drain(..*p);
+            *p = 0;
+            self.end = !(self.next)(&mut self.buf);
+        }
+    }
+}
+struct Bits<B: Feed> {
+    b: B,
     p: usize,
     acc: u64,
     n: u32,
     over: u32,
 }
-impl<'a> Bits<'a> {
+impl<B: Feed> Bits<B> {
     #[inline(always)]
     fn fill(&mut self) {
-        if self.p + 8 <= self.b.len() {
-            let w = u64::from_le_bytes(self.b[self.p..self.p + 8].try_into().unwrap());
+        if self.p + 8 <= self.b.all().len() {
+            let w = u64::from_le_bytes(self.b.all()[self.p..self.p + 8].try_into().unwrap());
             self.acc |= w << self.n;
             let k = (63 - self.n) >> 3;
             self.p += k as usize;
             self.n += k * 8;
         } else {
             while self.n <= 56 {
-                if let Some(&b) = self.b.get(self.p) {
+                if let Some(&b) = self.b.all().get(self.p) {
                     self.acc |= (b as u64) << self.n;
                     self.p += 1;
                 } else {
@@ -71,6 +102,13 @@ impl<'a> Bits<'a> {
                 }
                 self.n += 8;
             }
+        }
+    }
+    /// Asegura margen de entrada para un bloque de instrucciones sin comprobar cada vez.
+    #[inline(always)]
+    fn margin(&mut self) {
+        if self.p + 1024 > self.b.all().len() {
+            self.b.more(&mut self.p);
         }
     }
     #[inline(always)]
@@ -117,17 +155,48 @@ const MAX_OUT: usize = 1 << 30;
 
 /// Descomprime zlib o deflate crudo; ante datos dañados devuelve lo recuperado.
 pub fn inflate(b: &[u8]) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::with_capacity((b.len() * 4).min(1 << 26));
+    core(b, &mut o, MAX_OUT, &mut |_| false);
+    o
+}
+/// Descomprime sin tener nunca todo en memoria: `next` añade entrada (false al acabar) y `out`
+/// recibe la salida por orden (false para parar).
+pub fn inflate_chunks(next: &mut dyn FnMut(&mut Vec<u8>) -> bool, out: &mut dyn FnMut(&[u8]) -> bool) {
+    const CAP: usize = 1 << 21;
+    let mut o = Vec::with_capacity(CAP + 70_000);
+    let mut c = Chunks { buf: vec![], next, end: false };
+    c.more(&mut 0);
+    let mut done = 0;
+    let mut stop = false;
+    core(c, &mut o, CAP, &mut |o: &mut Vec<u8>| {
+        stop = !out(&o[done..]);
+        // Solo hacen falta los últimos 32 KB como diccionario.
+        let k = o.len() - 32768;
+        o.copy_within(k.., 0);
+        o.truncate(32768);
+        done = 32768;
+        !stop
+    });
+    if !stop {
+        out(&o[done.min(o.len())..]);
+    }
+}
+fn core<B: Feed>(b: B, o: &mut Vec<u8>, cap: usize, full: &mut dyn FnMut(&mut Vec<u8>) -> bool) {
+    let d = b.all();
     let mut p = 0;
-    while p < b.len() && is_ws(b[p]) && b[p] != 0 {
+    while p < d.len() && is_ws(d[p]) && d[p] != 0 {
         p += 1;
     }
-    let zlib = b.len() >= p + 2 && b[p] & 15 == 8 && (b[p] as u32 * 256 + b[p + 1] as u32) % 31 == 0;
-    if zlib || (b.len() >= p + 2 && b[p] & 15 == 8 && b[p] >> 4 <= 7) {
+    let zlib = d.len() >= p + 2 && d[p] & 15 == 8 && (d[p] as u32 * 256 + d[p + 1] as u32) % 31 == 0;
+    if zlib || (d.len() >= p + 2 && d[p] & 15 == 8 && d[p] >> 4 <= 7) {
         p += 2;
     }
     let mut r = Bits { b, p, acc: 0, n: 0, over: 0 };
-    let mut o: Vec<u8> = Vec::with_capacity((b.len() * 4).min(1 << 26));
     loop {
+        r.margin();
+        if o.len() > cap && !full(o) {
+            return;
+        }
         let last = r.bits(1);
         match r.bits(2) {
             0 => {
@@ -140,12 +209,19 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
                 r.p -= back.min(r.p);
                 r.acc = 0;
                 r.n = 0;
-                let e = (r.p + len).min(b.len());
-                o.extend_from_slice(&b[r.p..e]);
-                if e - r.p < len {
-                    break;
+                let mut len = len;
+                while len > 0 {
+                    if r.p >= r.b.all().len() {
+                        r.b.more(&mut r.p);
+                    }
+                    let e = (r.p + len).min(r.b.all().len());
+                    if e == r.p {
+                        return;
+                    }
+                    o.extend_from_slice(&r.b.all()[r.p..e]);
+                    len -= e - r.p;
+                    r.p = e;
                 }
-                r.p = e;
             }
             t @ (1 | 2) => {
                 let (lh, dh);
@@ -168,7 +244,7 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
                     let mut i = 0;
                     while i < nl + nd {
                         r.fill();
-                        let Some(s) = r.sym(&ch) else { return o };
+                        let Some(s) = r.sym(&ch) else { return };
                         let (v, n) = match s {
                             0..=15 => (s as u8, 1),
                             16 => (if i > 0 { l[i - 1] } else { 0 }, 3 + r.bits(2)),
@@ -186,16 +262,17 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
                     dh = Huff::new(&l[nl..nl + nd]);
                 }
                 loop {
+                    r.margin();
                     r.fill();
-                    let Some(mut s) = r.sym(&lh) else { return o };
+                    let Some(mut s) = r.sym(&lh) else { return };
                     if s < 256 {
                         // Tras un fill caben al menos dos literales más.
                         o.push(s as u8);
-                        let Some(s2) = r.sym(&lh) else { return o };
+                        let Some(s2) = r.sym(&lh) else { return };
                         if s2 < 256 {
                             o.push(s2 as u8);
                             if r.over > 8 {
-                                return o;
+                                return;
                             }
                             continue;
                         }
@@ -205,18 +282,18 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
                         break;
                     }
                     s -= 257;
-                    if s >= 29 || r.over > 8 || o.len() > MAX_OUT {
-                        return o;
+                    if s >= 29 || r.over > 8 || o.len() > cap && !full(o) {
+                        return;
                     }
                     let len = LB[s as usize] as usize + r.bits(LX[s as usize] as u32) as usize;
                     r.fill();
-                    let Some(d) = r.sym(&dh) else { return o };
+                    let Some(d) = r.sym(&dh) else { return };
                     if d >= 30 {
-                        return o;
+                        return;
                     }
                     let dist = DB[d as usize] as usize + r.bits((d / 2).saturating_sub(1)) as usize;
                     if dist > o.len() {
-                        return o;
+                        return;
                     }
                     let st = o.len() - dist;
                     if dist >= len {
@@ -235,7 +312,6 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    o
 }
 
 pub fn lzw(b: &[u8], early: bool) -> Vec<u8> {

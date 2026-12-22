@@ -28,11 +28,93 @@ pub struct Mask {
     r: IRect,
     a: Vec<u8>,
     out: u8,
+    /// Si está, sustituye a `a`.
+    runs: Option<Runs>,
+}
+/// Recorte por tramos: por fila, intervalos cubiertos en orden. Lo que falta es cero.
+#[derive(Default)]
+struct Runs {
+    /// Primer tramo de cada fila, con uno de más al final.
+    at: Vec<u32>,
+    v: Vec<(i32, i32, u8)>,
+}
+impl Runs {
+    fn row(&self, i: usize) -> &[(i32, i32, u8)] {
+        &self.v[self.at[i] as usize..self.at[i + 1] as usize]
+    }
+}
+/// Reúne tramos según salen del rasterizador, cruzándolos con un recorte anterior.
+struct Cut<'a> {
+    y0: i32,
+    o: Runs,
+    old: Option<&'a Mask>,
+    /// Posición en la fila del recorte anterior.
+    k: usize,
+}
+impl Cut<'_> {
+    fn end(mut self, rows: usize) -> Runs {
+        self.o.at.resize(rows + 1, self.o.v.len() as u32);
+        self.o
+    }
+    #[inline]
+    fn put(&mut self, x0: i32, x1: i32, a: u8) {
+        if a > 0 {
+            let s = *self.o.at.last().unwrap() as usize;
+            match self.o.v[s..].last_mut() {
+                Some(l) if l.1 == x0 && l.2 == a => l.1 = x1,
+                _ => self.o.v.push((x0, x1, a)),
+            }
+        }
+    }
+}
+impl Sink for Cut<'_> {
+    #[inline]
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+        let i = (y - self.y0) as usize;
+        if self.o.at.len() <= i {
+            self.o.at.resize(i + 1, self.o.v.len() as u32);
+            self.k = 0;
+        }
+        let Some(m) = self.old else { return self.put(x0, x1, a) };
+        if y < m.r.y0 || y >= m.r.y1 {
+            return;
+        }
+        let row = m.runs.as_ref().unwrap().row((y - m.r.y0) as usize);
+        while self.k < row.len() && row[self.k].1 <= x0 {
+            self.k += 1;
+        }
+        let mut k = self.k;
+        while k < row.len() && row[k].0 < x1 {
+            let (p, q, b) = row[k];
+            self.put(p.max(x0), q.min(x1), mul8(a, b));
+            k += 1;
+        }
+    }
 }
 impl Mask {
     #[inline]
     fn apply(&self, y: i32, x0: i32, cov: &mut [u8]) {
         let n = cov.len();
+        if let Some(rs) = &self.runs {
+            if y < self.r.y0 || y >= self.r.y1 {
+                cov.fill(0);
+                return;
+            }
+            let mut p = 0;
+            for &(a, b, m) in rs.row((y - self.r.y0) as usize) {
+                let (a, b) = ((a - x0).clamp(0, n as i32) as usize, (b - x0).clamp(0, n as i32) as usize);
+                if a >= b {
+                    continue;
+                }
+                cov[p..a].fill(0);
+                if m < 255 {
+                    cov[a..b].iter_mut().for_each(|c| *c = mul8(*c, m));
+                }
+                p = b;
+            }
+            cov[p..].fill(0);
+            return;
+        }
         let iny = y >= self.r.y0 && y < self.r.y1;
         let (a, b) = ((self.r.x0 - x0).clamp(0, n as i32) as usize, (self.r.x1 - x0).clamp(0, n as i32) as usize);
         let (a, b) = if iny && a < b { (a, b) } else { (n, n) };
@@ -303,6 +385,34 @@ impl Sink for Solid<'_> {
             for d in row {
                 *d = s + mul(*d, ia);
             }
+        }
+    }
+}
+/// Color liso a través de un recorte por tramos.
+struct Thru<'a, 'b> {
+    s: Solid<'a>,
+    m: &'b Mask,
+    y: i32,
+    k: usize,
+}
+impl Sink for Thru<'_, '_> {
+    #[inline]
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+        if y < self.m.r.y0 || y >= self.m.r.y1 {
+            return;
+        }
+        if y != self.y {
+            (self.y, self.k) = (y, 0);
+        }
+        let row = self.m.runs.as_ref().unwrap().row((y - self.m.r.y0) as usize);
+        while self.k < row.len() && row[self.k].1 <= x0 {
+            self.k += 1;
+        }
+        let mut k = self.k;
+        while k < row.len() && row[k].0 < x1 {
+            let (p, q, b) = row[k];
+            self.s.span(y, p.max(x0), q.min(x1), mul8(a, b));
+            k += 1;
         }
     }
 }
@@ -695,6 +805,11 @@ impl<'a> Render<'a> {
             self.rs.sweep(evenodd, &mut Solid { l: &mut self.layer, c, opaque: c >> 24 == 255 });
             return;
         }
+        if let (Source::Solid(c), Some(m), None, Blend::Normal) = (&src, gs.mask.as_deref().filter(|m| m.runs.is_some()), &gs.smask, gs.blend) {
+            let c = mul(*c, al as u32);
+            self.rs.sweep(evenodd, &mut Thru { s: Solid { l: &mut self.layer, c, opaque: c >> 24 == 255 }, m, y: i32::MIN, k: 0 });
+            return;
+        }
         let (m, s) = (gs.mask.clone(), gs.smask.clone());
         let mut sink =
             Cover { l: &mut self.layer, cov: &mut self.cov, buf: &mut self.src, src: &src, masks: [m.as_deref(), s.as_deref()], alpha: al, blend: gs.blend };
@@ -720,7 +835,7 @@ impl<'a> Render<'a> {
                 if sp.v.is_empty() {
                     return;
                 }
-                let mut m = Mask { r: sp.r, a: vec![0; sp.r.w() * sp.r.h()], out: 0 };
+                let mut m = Mask { r: sp.r, a: vec![0; sp.r.w() * sp.r.h()], out: 0, runs: None };
                 let mut to = ToMask { r: m.r, a: &mut m.a };
                 sp.v.iter().for_each(|s| to.span(s.0, s.1, s.2, s.3));
                 self.pattern(&pat, id, rgb, m, a);
@@ -794,17 +909,26 @@ impl<'a> Render<'a> {
         if r.empty() || self.text.is_some() {
             return;
         }
-        let mut a = vec![0; r.w() * r.h()];
         self.rs.begin(r);
         self.rs.path(p, m);
-        self.rs.sweep(evenodd, &mut ToMask { r, a: &mut a });
-        if let Some(o) = &self.gs.mask {
-            for y in r.y0..r.y1 {
-                let i = (y - r.y0) as usize * r.w();
-                o.apply(y, r.x0, &mut a[i..i + r.w()]);
+        let old = self.gs.mask.take();
+        let thin = old.as_deref().filter(|o| o.runs.is_some());
+        let mut c = Cut { y0: r.y0, o: Runs::default(), old: thin, k: 0 };
+        self.rs.sweep(evenodd, &mut c);
+        let runs = c.end(r.h());
+        if let (Some(o), None) = (&old, thin) {
+            // El recorte anterior es una máscara densa (patrón o imagen): se combinan en denso.
+            let mut a = vec![0; r.w() * r.h()];
+            for (i, row) in a.chunks_mut(r.w()).enumerate() {
+                for &(p, q, v) in runs.row(i) {
+                    row[(p - r.x0) as usize..(q - r.x0) as usize].fill(v);
+                }
+                o.apply(r.y0 + i as i32, r.x0, row);
             }
+            self.gs.mask = Some(Rc::new(Mask { r, a, out: 0, runs: None }));
+            return;
         }
-        self.gs.mask = Some(Rc::new(Mask { r, a, out: 0 }));
+        self.gs.mask = Some(Rc::new(Mask { r, a: vec![], out: 0, runs: Some(runs) }));
     }
 
     // ---------- Patrones y degradados ----------
@@ -1238,7 +1362,7 @@ impl<'a> Render<'a> {
                 *o = map[v.min(255) as usize];
             }
         }
-        Some(Rc::new(Mask { r, a, out }))
+        Some(Rc::new(Mask { r, a, out, runs: None }))
     }
 
     // ---------- Imágenes ----------
@@ -1406,7 +1530,7 @@ impl<'a> Render<'a> {
             let mut buf = vec![];
             let src = Source::Row(&f);
             self.rs.sweep(false, &mut Cover { l: &mut l, cov: &mut cov, buf: &mut buf, src: &src, masks: [None, None], alpha: 255, blend: Blend::Normal });
-            let mk = Mask { r, a: l.px.iter().map(|p| (p >> 24) as u8).collect(), out: 0 };
+            let mk = Mask { r, a: l.px.iter().map(|p| (p >> 24) as u8).collect(), out: 0, runs: None };
             let (pat, id) = self.gs.fill.pat.clone().unwrap();
             let (rgb, a) = (self.gs.fill.rgb, self.gs.fa);
             self.pattern(&pat, id, rgb, mk, a);

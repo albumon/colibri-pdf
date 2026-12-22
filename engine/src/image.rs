@@ -46,6 +46,11 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> 
     }
     let cso = doc.get2(d, "ColorSpace", "CS");
     let mut cs = if stencil { None } else { Cs::load(doc, &cso, res) };
+    if !stencil && scale >= 2. && bpc == 8 {
+        if let Some(i) = giant(doc, s, w, h, cs.as_ref(), scale as usize) {
+            return Some(i);
+        }
+    }
     let (data, codec) = doc.data_img(s);
     // `scale` llega sin acotar para que la máscara, a veces más fina, conserve su detalle.
     let (raw, scale) = (scale, scale.max(1.));
@@ -163,6 +168,159 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> 
         }
     }
     Some(img)
+}
+
+/// Imagen de cientos de megabytes sin comprimir: se reduce por áreas según se descomprime, sin
+/// llegar a tenerla entera en memoria.
+fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usize) -> Option<Img> {
+    let cs = cs?;
+    let n = cs.n();
+    let rb = w.checked_mul(n)?;
+    if n == 0 || n > 4 || rb.checked_mul(h)? < 128 << 20 || ["Mask", "SMask", "Decode", "D"].iter().any(|k| !doc.get(&s.dict, k).is_null()) {
+        return None;
+    }
+    let f = doc.filters(s);
+    let flate = match &f[..] {
+        [] => false,
+        [(k, p)] if matches!(&k[..], "FlateDecode" | "Fl") && p.get("Predictor").and_then(|o| o.int()).unwrap_or(1) < 2 => true,
+        _ => return None,
+    };
+    let (off, len) = doc.span(s)?;
+    let (ow, oh) = (w.div_ceil(r), h.div_ceil(r));
+    let mut red = Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * n], out: Vec::with_capacity(ow * oh * n) };
+    let mut pos = 0;
+    let mut next = |b: &mut Vec<u8>| {
+        let k = (len - pos).min(1 << 20) as usize;
+        let a = b.len();
+        b.resize(a + k, 0);
+        doc.read_at(off + pos, &mut b[a..]);
+        pos += k as u64;
+        pos < len
+    };
+    let mut go = |out: &mut dyn FnMut(&[u8]) -> bool| {
+        if flate {
+            crate::filter::inflate_chunks(&mut next, out);
+        } else {
+            let mut b = vec![];
+            loop {
+                b.clear();
+                let more = next(&mut b);
+                if !out(&b) || !more {
+                    break;
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Un hilo descomprime y otro promedia.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        red = std::thread::scope(|sc| {
+            let t = sc.spawn(move || {
+                let mut red = red;
+                for b in rx {
+                    if !red.push(&b) {
+                        break;
+                    }
+                }
+                red
+            });
+            go(&mut |b| tx.send(b.to_vec()).is_ok());
+            drop(tx);
+            t.join().unwrap()
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    go(&mut |b| red.push(b));
+    red.end();
+    red.out.resize(ow * oh * n, 0);
+    let src = Src { w: ow, h: oh, n, bpc: 8, data: red.out, shift: 0, cs: None, alpha: None };
+    Some(convert(&src, 1, cs, None, None))
+}
+/// Acumula filas de bytes y emite medias de celdas de r × r.
+struct Reduce {
+    w: usize,
+    n: usize,
+    r: usize,
+    rb: usize,
+    h: usize,
+    row: Vec<u8>,
+    y: usize,
+    acc: Vec<u32>,
+    out: Vec<u8>,
+}
+impl Reduce {
+    fn push(&mut self, mut b: &[u8]) -> bool {
+        while !b.is_empty() && self.y < self.h {
+            if self.row.is_empty() && b.len() >= self.rb {
+                let (a, c) = b.split_at(self.rb);
+                self.line(a);
+                b = c;
+                continue;
+            }
+            let k = (self.rb - self.row.len()).min(b.len());
+            self.row.extend_from_slice(&b[..k]);
+            b = &b[k..];
+            if self.row.len() == self.rb {
+                let row = std::mem::take(&mut self.row);
+                self.line(&row);
+                self.row = row;
+                self.row.clear();
+            }
+        }
+        self.y < self.h
+    }
+    fn line(&mut self, l: &[u8]) {
+        let (n, r) = (self.n, self.r);
+        match n {
+            1 => self.acc.iter_mut().zip(l.chunks(r)).for_each(|(a, c)| *a += c.iter().map(|v| *v as u32).sum::<u32>()),
+            3 => {
+                for (a, c) in self.acc.chunks_exact_mut(3).zip(l.chunks(3 * r)) {
+                    // Bloques de 48 bytes: tres sumas de 16 sin mezclar canales, que se vectorizan.
+                    let mut t = [0u32; 3];
+                    let mut it = c.chunks_exact(48);
+                    let mut s = [0u16; 48];
+                    let mut k = 0;
+                    for b in &mut it {
+                        for (s, v) in s.iter_mut().zip(b) {
+                            *s += *v as u16;
+                        }
+                        k += 1;
+                        if k == 256 {
+                            s.iter_mut().enumerate().for_each(|(i, v)| t[i % 3] += std::mem::take(v) as u32);
+                            k = 0;
+                        }
+                    }
+                    s.iter().enumerate().for_each(|(i, v)| t[i % 3] += *v as u32);
+                    it.remainder().iter().enumerate().for_each(|(i, v)| t[i % 3] += *v as u32);
+                    (a[0], a[1], a[2]) = (a[0] + t[0], a[1] + t[1], a[2] + t[2]);
+                }
+            }
+            _ => {
+                for (a, c) in self.acc.chunks_exact_mut(n).zip(l.chunks(n * r)) {
+                    c.iter().enumerate().for_each(|(i, v)| a[i % n] += *v as u32);
+                }
+            }
+        }
+        self.y += 1;
+        if self.y % r == 0 {
+            self.flush(r);
+        }
+    }
+    fn flush(&mut self, rows: usize) {
+        for (x, a) in self.acc.chunks_exact_mut(self.n).enumerate() {
+            let k = (((x + 1) * self.r).min(self.w) - x * self.r) as u32 * rows as u32;
+            for v in a {
+                self.out.push(((*v + k / 2) / k) as u8);
+                *v = 0;
+            }
+        }
+    }
+    fn end(&mut self) {
+        if self.y % self.r > 0 {
+            self.flush(self.y % self.r);
+        }
+    }
 }
 
 fn stencil_img(s: &Src, r: usize, inv: bool) -> Img {
