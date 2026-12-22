@@ -25,11 +25,12 @@ El adaptador, `colibri-arena`, vive en el repositorio del motor (`engine/src/bin
 | Prueba | Tiempo | Diferencia con `referencia.py` |
 |---|---|---|
 | babel, página 1 | 0,8 s | 0,88 |
+| babel, página 2 | 0,15 s | 4,74 |
 | fractal | 1,0 s | 1,60 |
 | guiones | 0,15 s | 2,89 |
 | oráculo | 3,8 s | 0,02 |
 | enigma | 20 s | 0,00 |
-| firmamento | 28 s | sin contrastar |
+| firmamento | 28 s | 0,00 |
 
 No he medido los demás monstruos, la conformidad, la estabilidad ni la interactividad de la arena.
 
