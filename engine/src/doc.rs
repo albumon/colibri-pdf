@@ -927,6 +927,20 @@ impl Doc {
         Some(Page { dict, crop, rotate, unit })
     }
 
+    /// Bytes comprimidos del contenido de una página: una idea barata de su dificultad.
+    pub fn content_size(&self, i: usize) -> u64 {
+        let Some(p) = self.page(i) else { return 0 };
+        let one = |o: &Obj| match self.resolve(o) {
+            Obj::Stream(s) => self.get(&s.dict, "Length").int().unwrap_or(0).max(0) as u64,
+            _ => 0,
+        };
+        match self.get(&p.dict, "Contents") {
+            Obj::Arr(a) => a.iter().take(4096).map(one).sum(),
+            Obj::Stream(s) => self.get(&s.dict, "Length").int().unwrap_or(0).max(0) as u64,
+            _ => 0,
+        }
+    }
+
     // ---------- Capas opcionales ----------
     fn setup_oc(&self) {
         let r = self.root();

@@ -332,6 +332,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 _ => {
+                    if depth > 60 {
+                        break;
+                    }
                     let save = self.p;
                     match self.obj_d(depth + 1) {
                         Some(Obj::Op(o, n)) if matches!(&o[..n as usize], b"endobj" | b"stream") => {

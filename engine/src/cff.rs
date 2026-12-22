@@ -438,7 +438,8 @@ impl Cs<'_> {
                     }
                 }
                 10 | 29 => {
-                    let t = if c == 10 { &self.f.fds[self.fd].subrs } else { &self.f.gsubr };
+                    let none = vec![];
+                    let t = if c == 10 { self.f.fds.get(self.fd).map_or(&none, |f| &f.subrs) } else { &self.f.gsubr };
                     let bias = if t.len() < 1240 { 107 } else if t.len() < 33900 { 1131 } else { 32768 };
                     let k = self.st.pop().unwrap_or(0.) as i64 + bias;
                     if depth < 12 && k >= 0 {

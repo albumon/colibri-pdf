@@ -186,6 +186,10 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
         _ => return None,
     };
     let (off, len) = doc.span(s)?;
+    // Deflate no pasa de 1032 a 1: si no puede haber tantos datos, las medidas mienten.
+    if (len as usize).saturating_mul(if flate { 1040 } else { 1 }) < rb * h {
+        return None;
+    }
     let (ow, oh) = (w.div_ceil(r), h.div_ceil(r));
     let mut red = Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * n], out: Vec::with_capacity(ow * oh * n) };
     let mut pos = 0;

@@ -12,19 +12,16 @@ crate-type = ["cdylib", "rlib"]
 name = "colibri"
 path = "src/main.rs"
 
+# Adaptador para https://pdf-arena.com
+[[bin]]
+name = "colibri-arena"
+path = "src/bin/arena.rs"
+
 [dependencies]
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 debug = false
 strip = true
-
-# Binario de pruebas: conserva el desenrollado para aislar fallos por página.
-[profile.probe]
-inherits = "release"
-panic = "unwind"
-strip = false
-debug = 1

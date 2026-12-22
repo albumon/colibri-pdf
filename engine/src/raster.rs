@@ -278,7 +278,7 @@ impl Raster {
         }
         let w = self.r.w();
         let st = w + 2;
-        let eps = (self.edges as f32 * 4e-9).min(0.02);
+        let eps = (self.edges as f32 * 2e-8).min(0.03);
         let conv = |v: f32| -> u8 {
             let v = v.abs();
             if v < eps {
@@ -422,11 +422,12 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
         subs.push((cur, false));
     }
     let dsum: f64 = st.dash.iter().sum();
-    let dashed = !st.dash.is_empty() && dsum * sc > 0.05 && st.dash.iter().all(|d| *d >= 0.);
+    // Con remates mucho mayores que los huecos la línea es continua.
+    let solid = st.cap > 0 && st.dash.iter().all(|d| *d < hw * 0.2);
+    let dashed = !solid && !st.dash.is_empty() && dsum * sc > 0.05 && st.dash.iter().all(|d| *d >= 0.);
     // Límites visibles en espacio de usuario para descartar guiones lejanos.
-    let vis = m.inv().map(|i| {
-        let r = rs.r;
-        let b = i.bbox([r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64]);
+    let view = m.inv().map(|i| i.bbox([rs.r.x0 as f64, rs.r.y0 as f64, rs.r.x1 as f64, rs.r.y1 as f64]));
+    let vis = view.map(|b| {
         let e = hw * st.miter.max(2.);
         [b[0] - e, b[1] - e, b[2] + e, b[3] + e]
     });
@@ -468,17 +469,42 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
             let (a, b) = (pts[k - 1], pts[k]);
             let len = (b.0 - a.0).hypot(b.1 - a.1);
             let mut pos = 0.;
-            if let Some(v) = &vis {
-                // Segmento por completo fuera: avanzar la fase sin generar guiones.
-                if a.0.max(b.0) < v[0] || a.0.min(b.0) > v[2] || a.1.max(b.1) < v[1] || a.1.min(b.1) > v[3] {
-                    let tot = dsum * if nd % 2 == 1 { 2. } else { 1. };
-                    pos = ((len / tot).floor() - 1.).max(0.) * tot;
-                    if pos > 0. {
-                        seg.clear();
+            // Tramo visible del segmento, en distancia recorrida: fuera de él la fase avanza por
+            // periodos enteros, sin generar guiones.
+            let tot = dsum * if nd % 2 == 1 { 2. } else { 1. };
+            let (ux, uy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+            // Cada guion es una franja perpendicular al segmento: basta proyectar la zona visible.
+            if !(tot > len * 1e-12) {
+                // Tan largo que un periodo se pierde en el redondeo.
+                seg.push(b);
+                continue;
+            }
+            let (from, to) = view.filter(|_| len > tot * 4.).map_or((0., len), |v| {
+                let e = if st.cap > 0 { hw } else { 0. };
+                let c = [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])].map(|p| (p.0 - a.0) * ux + (p.1 - a.1) * uy);
+                let (lo, hi) = c.iter().fold((f64::MAX, f64::MIN), |r, t| (r.0.min(*t), r.1.max(*t)));
+                let far = [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])].map(|p| (p.1 - a.1) * ux - (p.0 - a.0) * uy);
+                if far.iter().all(|d| *d > hw) || far.iter().all(|d| *d < -hw) { (len, len) } else { ((lo - e).max(0.), (hi + e).min(len)) }
+            });
+            let at = |pos: f64| (a.0 + (b.0 - a.0) * pos / len, a.1 + (b.1 - a.1) * pos / len);
+            let jump = |pos: &mut f64, until: f64, seg: &mut Vec<(f64, f64)>, on: bool| {
+                let k = ((until - *pos) / tot).floor() - 1.;
+                if k >= 1. {
+                    *pos += k * tot;
+                    seg.clear();
+                    if on {
+                        seg.push(at(*pos));
                     }
                 }
-            }
+            };
+            jump(&mut pos, from, &mut seg, on);
             while len - pos > left {
+                if pos > to {
+                    jump(&mut pos, len, &mut seg, on);
+                    if len - pos <= left {
+                        break;
+                    }
+                }
                 pos += left;
                 let q = (a.0 + (b.0 - a.0) * pos / len, a.1 + (b.1 - a.1) * pos / len);
                 if on {

@@ -358,6 +358,7 @@ pub struct Render<'a> {
     text: Option<Vec<TextChar>>,
     /// Mosaicos abiertos en este momento.
     path: Vec<u32>,
+    calls: u32,
     page_area: f64,
 }
 
@@ -674,6 +675,7 @@ impl<'a> Render<'a> {
             src: vec![],
             text: None,
             path: vec![],
+            calls: 0,
             page_area: 0.,
         }
     }
@@ -1157,9 +1159,20 @@ impl<'a> Render<'a> {
         })
     }
     fn form(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
-        if self.depth > 24 || self.gs.clip.empty() {
+        // Un formulario no puede dibujarse a sí mismo, ni a través de otros.
+        if self.depth > 24 || self.gs.clip.empty() || f.id.0 > 0 && self.path.contains(&f.id.0) {
             return;
         }
+        // Formularios que se multiplican en cada nivel: tope de trabajo por página.
+        self.calls += 1;
+        if self.calls > 3_000_000 {
+            return;
+        }
+        self.path.push(f.id.0);
+        self.form_in(f, pres);
+        self.path.pop();
+    }
+    fn form_in(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
         let d = f.dict.clone();
         let res = self.doc.get(&d, "Resources").dict().cloned();
         let res = res.as_deref().or(pres);

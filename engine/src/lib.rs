@@ -16,6 +16,8 @@ pub mod jpeg;
 pub mod jpx;
 pub mod mq;
 pub mod obj;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod par;
 pub mod ps;
 pub mod raster;
 pub mod shade;
