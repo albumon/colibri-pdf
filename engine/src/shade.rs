@@ -29,6 +29,59 @@ impl Col {
     }
 }
 
+/// Sombreado por función evaluado por lotes.
+struct Lots<'a> {
+    p: &'a crate::ps::Program,
+    /// De píxel a dominio de la función, y de píxel a espacio del sombreado (para /BBox).
+    q: Mat,
+    inv: Mat,
+    dm: [f64; 4],
+    pd: &'a [f64],
+    pr: &'a [f64],
+    bbox: Option<[f64; 4]>,
+    night: bool,
+}
+impl Lots<'_> {
+    fn row(&self, r: &mut crate::ps::Regs, y: i32, x0: i32, o: &mut [u32]) {
+        const N: usize = crate::ps::N;
+        let n = self.pr.len() / 2;
+        for (k, o) in o.chunks_mut(N).enumerate() {
+            let mut hit = [false; N];
+            let (mut xs, mut ys) = ([0.; N], [0.; N]);
+            for i in 0..N {
+                let (x, yy) = (x0 as f64 + (k * N + i) as f64 + 0.5, y as f64 + 0.5);
+                let (a, b) = self.q.pt(x, yy);
+                hit[i] = i < o.len() && a >= self.dm[0] && a <= self.dm[1] && b >= self.dm[2] && b <= self.dm[3];
+                if let (true, Some(bb)) = (hit[i], self.bbox) {
+                    let (u, v) = self.inv.pt(x, yy);
+                    hit[i] = u >= bb[0] && u <= bb[2] && v >= bb[1] && v <= bb[3];
+                }
+                (xs[i], ys[i]) = (a.max(self.pd[0]).min(self.pd[1]), b.max(self.pd[2]).min(self.pd[3]));
+            }
+            if !hit.contains(&true) {
+                o.fill(0);
+                continue;
+            }
+            // Los puntos que no se pintan repiten uno que sí: no alargan las ramas.
+            let first = hit.iter().position(|h| *h).unwrap();
+            for i in 0..N {
+                if !hit[i] {
+                    (xs[i], ys[i]) = (xs[first], ys[first]);
+                }
+            }
+            self.p.input(r, 0).0 = xs;
+            self.p.input(r, 1).0 = ys;
+            self.p.run(r);
+            for (i, o) in o.iter_mut().enumerate() {
+                let g = |j: usize| (self.p.output(r, j, i).max(self.pr[j * 2]).min(self.pr[j * 2 + 1]).clamp(0., 1.) * 255. + 0.5) as u8;
+                let c = if n == 1 { [g(0); 3] } else { [g(0), g(1), g(2)] };
+                let c = if self.night { night(c) } else { c };
+                *o = if hit[i] { pack(c[0] as u32, c[1] as u32, c[2] as u32, 255) } else { 0 };
+            }
+        }
+    }
+}
+
 /// Invierte la luminosidad HSL conservando tono y croma; suaviza los extremos.
 pub fn night(c: [u8; 3]) -> [u8; 3] {
     let (mx, mn) = (c[0].max(c[1]).max(c[2]) as i32, c[0].min(c[1]).min(c[2]) as i32);
@@ -52,6 +105,41 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
         let dm = dom.filter(|d| d.len() == 4).unwrap_or(vec![0., 1., 0., 1.]);
         let fm = Mat::from(&doc.nums(d, "Matrix").unwrap_or_default()).inv()?;
         let inv = inv?;
+        if let Some((p, pd, pr)) = col.f.as_ref().filter(|_| matches!(*col.cs, Cs::Rgb | Cs::Gray)).and_then(|f| f.program(col.cs.n())).filter(|p| p.1.len() == 4) {
+            let l = Lots { p: &p, q: inv.then(&fm), inv, dm: [dm[0], dm[1], dm[2], dm[3]], pd, pr, bbox, night: nt };
+            // Con mucho cálculo por delante, la zona entera se reparte entre hilos.
+            let cost = p.len() as f64 * region.w() as f64 * region.h() as f64;
+            #[cfg(not(target_arch = "wasm32"))]
+            if cost > 5e7 {
+                let w = region.w();
+                let mut px = vec![0u32; w * region.h()];
+                let next = std::sync::Mutex::new(px.chunks_mut(w).enumerate());
+                let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+                std::thread::scope(|s| {
+                    for _ in 0..n {
+                        s.spawn(|| {
+                            let mut r = l.p.regs();
+                            loop {
+                                let Some((i, row)) = next.lock().unwrap().next() else { break };
+                                l.row(&mut r, region.y0 + i as i32, region.x0, row);
+                            }
+                        });
+                    }
+                });
+                return Some(Box::new(move |y, x0, o| {
+                    let k = (y - region.y0) as usize * w + (x0 - region.x0) as usize;
+                    o.copy_from_slice(&px[k..k + o.len()]);
+                }));
+            }
+            let _ = cost;
+            let (pd, pr) = (pd.to_vec(), pr.to_vec());
+            let (q, dm) = (l.q, l.dm);
+            let regs = std::cell::RefCell::new(p.regs());
+            return Some(Box::new(move |y, x0, o| {
+                let l = Lots { p: &p, q, inv, dm, pd: &pd, pr: &pr, bbox, night: nt };
+                l.row(&mut regs.borrow_mut(), y, x0, o);
+            }));
+        }
         return Some(Box::new(move |y, x0, o| {
             for (i, p) in o.iter_mut().enumerate() {
                 let (u, v) = inv.pt(x0 as f64 + i as f64 + 0.5, y as f64 + 0.5);

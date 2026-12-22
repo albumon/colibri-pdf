@@ -7,7 +7,7 @@ pub enum Func {
     Sampled { dom: Vec<f64>, range: Vec<f64>, size: Vec<usize>, enc: Vec<f64>, dec: Vec<f64>, data: Vec<f32> },
     Exp { dom: Vec<f64>, c0: Vec<f64>, c1: Vec<f64>, n: f64 },
     Stitch { dom: Vec<f64>, f: Vec<Func>, bounds: Vec<f64>, enc: Vec<f64> },
-    Ps { dom: Vec<f64>, range: Vec<f64>, code: Vec<Ps> },
+    Ps { dom: Vec<f64>, range: Vec<f64>, code: Vec<Ps>, fast: std::cell::OnceCell<Option<std::rc::Rc<crate::ps::Program>>> },
     Multi(Vec<Func>),
     Identity,
 }
@@ -17,7 +17,7 @@ pub enum Ps {
     If(Vec<Ps>),
     IfElse(Vec<Ps>, Vec<Ps>),
 }
-const PSOPS: [&[u8]; 42] = [
+pub const PSOPS: [&[u8]; 42] = [
     b"abs", b"add", b"and", b"atan", b"bitshift", b"ceiling", b"copy", b"cos", b"cvi", b"cvr", b"div", b"dup", b"eq", b"exch", b"exp", b"floor",
     b"ge", b"gt", b"idiv", b"index", b"le", b"ln", b"log", b"lt", b"mod", b"mul", b"ne", b"neg", b"not", b"or", b"pop", b"roll", b"round", b"sin",
     b"sqrt", b"sub", b"truncate", b"xor", b"true", b"false", b"if", b"ifelse",
@@ -101,17 +101,29 @@ impl Func {
             }
             4 => {
                 let b = doc.data(o.stream()?);
-                let mut l = Lexer::new(&b, 0);
-                l.content = true;
-                while let Some(o) = l.obj() {
-                    if o.op() == Some(b"{") {
-                        break;
-                    }
-                }
-                Func::Ps { dom, range, code: Self::ps(&mut l, 0)? }
+                Func::Ps { dom, range, code: Self::parse_ps(&b)?, fast: Default::default() }
             }
             _ => return None,
         })
+    }
+    pub fn parse_ps(b: &[u8]) -> Option<Vec<Ps>> {
+        let mut l = Lexer::new(b, 0);
+        l.content = true;
+        while let Some(o) = l.obj() {
+            if o.op() == Some(b"{") {
+                break;
+            }
+        }
+        Self::ps(&mut l, 0)
+    }
+    /// Versión compilada, si es una función PostScript con tantas salidas como `n`.
+    pub fn program(&self, n: usize) -> Option<(std::rc::Rc<crate::ps::Program>, &[f64], &[f64])> {
+        let Func::Ps { dom, range, code, fast } = self else { return None };
+        if range.len() != n * 2 {
+            return None;
+        }
+        let p = fast.get_or_init(|| crate::ps::Program::new(code, dom.len() / 2, n, &dom.chunks_exact(2).map(|d| d[0] >= 0.).collect::<Vec<_>>()).map(std::rc::Rc::new));
+        Some((p.clone()?, dom, range))
     }
     fn ps(l: &mut Lexer, depth: u32) -> Option<Vec<Ps>> {
         let mut v = vec![];
@@ -194,7 +206,7 @@ impl Func {
                 clampr(&mut out, range);
                 out
             }
-            Func::Ps { dom, range, code } => {
+            Func::Ps { dom, range, code, .. } => {
                 clampr(&mut x, dom);
                 run_ps(code, &mut x);
                 let n = range.len() / 2;
@@ -211,7 +223,7 @@ impl Func {
     }
 }
 
-fn run_ps(code: &[Ps], s: &mut Vec<f64>) {
+pub fn run_ps(code: &[Ps], s: &mut Vec<f64>) {
     for c in code {
         match c {
             Ps::Num(v) => s.push(*v),

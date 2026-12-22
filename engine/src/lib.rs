@@ -16,6 +16,7 @@ pub mod jpeg;
 pub mod jpx;
 pub mod mq;
 pub mod obj;
+pub mod ps;
 pub mod raster;
 pub mod shade;
 pub mod truetype;
