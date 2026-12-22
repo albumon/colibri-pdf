@@ -65,7 +65,7 @@ pub fn decode(b: &[u8], p: &Params) -> (Vec<u8>, usize) {
     let mut r = R { b, p: 0 };
     let w = p.cols as i32;
     let rb = p.cols.div_ceil(8);
-    let mut out: Vec<u8> = Vec::with_capacity(rb * p.rows);
+    let mut out: Vec<u8> = Vec::with_capacity((rb.saturating_mul(p.rows)).min(1 << 26));
     // Posiciones de cambio de color de la línea de referencia.
     let mut refl: Vec<i32> = vec![w, w, w];
     let mut cur: Vec<i32> = vec![];

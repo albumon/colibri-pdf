@@ -1,6 +1,6 @@
 # Colibrí
 
-Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 890 KB que funciona sin conexión y sin servidor.
+Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 950 KB que funciona sin conexión y sin servidor.
 
 ## Usarlo
 
@@ -28,6 +28,7 @@ Hace falta Rust con el destino `wasm32-unknown-unknown` y Python 3. Si `wasm-opt
 |---|---|
 | `engine/src/doc.rs`, `obj.rs`, `crypt.rs`, `filter.rs` | Objetos, tabla de referencias y su reparación, cifrado RC4 y AES, descompresión |
 | `engine/src/interp.rs`, `raster.rs`, `shade.rs`, `color.rs` | Órdenes de dibujo, relleno por área exacta, degradados, mezclas, color |
+| `engine/src/ps.rs`, `par.rs` | Compilador de funciones PostScript a código por lotes; reparto de una página entre hilos |
 | `engine/src/font.rs`, `cff.rs`, `type1.rs`, `truetype.rs`, `cmap.rs` | Tipografías |
 | `engine/src/jpeg.rs`, `jpx.rs`, `jbig2.rs`, `ccitt.rs`, `image.rs` | Imágenes |
 | `engine/src/text.rs`, `api.rs`, `wasm.rs` | Texto, índice, enlaces y la interfaz con JavaScript |
@@ -40,6 +41,8 @@ De dónde sale la velocidad:
 - El archivo se lee en bloques, y solo los que hacen falta. Para enseñar la primera página de uno de 10 000 páginas y 35 MB basta con leer 1 MB; el tamaño de las demás se completa después, en segundo plano.
 - Cada letra se dibuja una vez por tamaño y se reutiliza.
 - Las imágenes se decodifican ya reducidas al tamaño en que se van a ver.
+- Las funciones PostScript se compilan a código de registros que evalúa 64 puntos a la vez.
+- Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
 
 ## Mediciones
@@ -50,24 +53,42 @@ En el mismo Chromium sin GPU, cada motor en su worker, 276 archivos (uno de cada
 
 | | Mediana | p95 | Suma |
 |---|---|---|---|
-| Colibrí | 8,9 ms | 79 ms | 5,2 s |
-| pdf.js 6.5 | 14,4 ms | 148 ms | 9,7 s |
+| Colibrí | 9,1 ms | 74 ms | 4,9 s |
+| pdf.js 6.5 | 14,8 ms | 139 ms | 9,4 s |
 
-Colibrí es más rápido en 227 de 276.
+Colibrí es más rápido en 224 de 276.
 
 Fuera del navegador, 1093 archivos:
 
 | | Mediana | p95 | Suma |
 |---|---|---|---|
-| Colibrí (WebAssembly, Node) | 1,6 ms | 58 ms | 15,9 s |
+| Colibrí (WebAssembly, Node) | 1,4 ms | 50 ms | 12,5 s |
 | MuPDF 1.28 (WebAssembly, Node) | 2,1 ms | 71 ms | 23,9 s |
 | PDFium (nativo) | 2,0 ms | 40 ms | 14,1 s |
 
-Tamaño comprimido: Colibrí 0,58 MB, pdf.js 0,51 MB (sin contar sus tipografías, tablas ni decodificadores aparte), MuPDF 4,7 MB.
+Tamaño comprimido: Colibrí 0,63 MB, pdf.js 0,51 MB (sin contar sus tipografías, tablas ni decodificadores aparte), MuPDF 4,7 MB.
 
 Fidelidad frente a PDFium en 1103 archivos (diferencia media por canal, de 0 a 255, en la página 1): mediana 0,08; por encima de 3 en 53 archivos. Muchas de esas diferencias son de color CMYK o calibrado, letras no incrustadas y archivos donde PDFium falla.
 
 `banco/` guarda los guiones de medida. Las rutas son las de la máquina donde se midió y hay que ajustarlas.
+
+## Casos extremos
+
+`banco/estres.py` genera PDF válidos pero desmedidos. Tiempo de dibujar una página a 992 px en la misma máquina de 4 núcleos:
+
+| Caso | Tiempo |
+|---|---|
+| Árbol de páginas de 1 000 000 de niveles: abrir | 0,6 s |
+| El mismo: saltar a la página 982 335 | 3,3 s |
+| Imagen de 30 000 × 30 000 píxeles (2,7 GB sin comprimir) | 6,0 s |
+| Un camino de 1 000 000 de aristas que se cruzan | 2,1 s |
+| 100 000 recortes circulares anidados | 4,0 s |
+| 1 000 000 de rectángulos, otros tantos rellenos y rótulos | 1,6 s |
+| Malla de 18 millones de triángulos | 2,2 s |
+
+`banco/roturas.py` hace lo contrario: 51 PDF dañados a propósito y miles de mutaciones al azar de archivos reales. Ninguno acaba en cierre, cuelgue ni consumo de memoria sin tope.
+
+`colibri-arena` es el adaptador para [pdf-arena](https://pdf-arena.com): `colibri-arena archivo.pdf LADO_PX PREFIJO PAGINA...`. Corta con un error si una página pasa de 42 s o de 16 GB.
 
 ## Lo que no hace
 

@@ -121,7 +121,7 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> 
             }
             "JBIG2Decode" => {
                 let g = p.get("JBIG2Globals").map(|o| doc.resolve(o)).and_then(|o| o.stream().map(|s| doc.data(s))).unwrap_or_default();
-                let b = jbig2::decode(&g, &data, w, h)?;
+                let b = jbig2::decode(&g, &data, w, h).filter(|_| w > 0 && h > 0)?;
                 // Empaquetar: en PDF 1 = negro equivale a muestra 0.
                 let rb = w.div_ceil(8);
                 let mut o = vec![0xffu8; rb * h];

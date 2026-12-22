@@ -195,7 +195,7 @@ impl Cff {
                     q += 2;
                     let mut k = 0;
                     if f > 0 {
-                        k = u(&b, q, f as usize).unwrap_or(0);
+                        k = u(&b, q, f.min(2) as usize).unwrap_or(0).min(n);
                         q += f as usize;
                     }
                     for j in 0..=k {

@@ -4,7 +4,7 @@ const [,,k0,step]=process.argv.map(Number);
 const T={'.mjs':'text/javascript','.html':'text/html','.pdf':'application/pdf','.wasm':'application/wasm'};
 const S=http.createServer((q,r)=>{const u=decodeURIComponent(q.url.split('?')[0]);if(u==='/')return r.writeHead(200,{'content-type':'text/html'}).end('<canvas id=c></canvas>');try{const b=fs.readFileSync('.'+u);r.writeHead(200,{'content-type':T[path.extname(u)]||'application/octet-stream'});r.end(b)}catch{r.writeHead(404).end()}}).listen(0);
 (async()=>{const P=S.address().port,b=await chromium.launch(),p=await b.newPage();await p.goto(`http://localhost:${P}/`);
-const mot=fs.readFileSync('/home/user/colibri/web/motor.js','utf8'),was=fs.readFileSync('/home/user/colibri/engine/target/wasm32-unknown-unknown/release/colibri.wasm.opt').toString('base64');
+const mot=fs.readFileSync('/home/user/colibri-pdf/web/motor.js','utf8'),was=fs.readFileSync('/home/user/colibri-pdf/engine/target/wasm32-unknown-unknown/release/colibri.wasm.opt').toString('base64');
 await p.evaluate(async([mot,was])=>{
  const B='/npm/node_modules/pdfjs-dist/';window.J=await import(B+'build/pdf.min.mjs');J.GlobalWorkerOptions.workerSrc=B+'build/pdf.worker.min.mjs';window.W=new J.PDFWorker();await W.promise;
  window.opt={cMapUrl:B+'cmaps/',cMapPacked:true,standardFontDataUrl:B+'standard_fonts/',wasmUrl:B+'wasm/',iccUrl:B+'iccs/',verbosity:0};

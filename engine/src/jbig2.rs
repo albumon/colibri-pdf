@@ -500,7 +500,12 @@ fn segments(b: &[u8]) -> Vec<Seg<'_>> {
     v
 }
 
+/// Medidas de un mapa de bits que se aceptan; más allá los datos están dañados.
+fn sane(w: usize, h: usize) -> Option<()> {
+    (w.checked_mul(h)? < 1 << 28 && w < 1 << 20).then_some(())
+}
 fn mmr(b: &[u8], w: usize, h: usize) -> Option<(Bm, usize)> {
+    sane(w, h)?;
     let (d, n) = ccitt::decode(b, &ccitt::Params { k: -1, cols: w.max(1), rows: h, align: false, black1: true });
     let mut o = Bm::new(w, h)?;
     let rb = w.div_ceil(8);
@@ -519,7 +524,7 @@ fn symdict(s: &Seg, c: &Ctx) -> Option<Vec<Rc<Bm>>> {
     let (tpl, rtpl) = (f >> 10 & 3, f >> 12 & 1);
     let at = if !huff { read_at(&mut r, if tpl == 0 { 4 } else { 1 })? } else { vec![] };
     let rat = if refagg && rtpl == 0 { read_at(&mut r, 2)? } else { vec![(-1, -1); 2] };
-    let (nex, nnew) = (r.u(4)?, r.u(4)?);
+    let (_, nnew) = (r.u(4)?, r.u(4)?);
     if nnew > 1 << 20 {
         return None;
     }
@@ -627,7 +632,7 @@ fn symdict(s: &Seg, c: &Ctx) -> Option<Vec<Rc<Bm>>> {
     }
     // Indicadores de exportación.
     let mut out = vec![];
-    let (mut i, mut on) = (0, false);
+    let (mut i, mut on, mut idle) = (0, false, 0);
     let t1 = std_tab(1);
     while i < syms.len() {
         let n = if huff { t1.int(&mut r)? } else { ex.get(&mut m)? }.max(0) as usize;
@@ -636,7 +641,9 @@ fn symdict(s: &Seg, c: &Ctx) -> Option<Vec<Rc<Bm>>> {
         }
         i += n;
         on = !on;
-        if n == 0 && i == 0 && out.len() > nex {
+        // Dos tramos vacíos seguidos no avanzan nunca: datos dañados.
+        idle = if n == 0 { idle + 1 } else { 0 };
+        if idle > 4 {
             break;
         }
     }
@@ -749,7 +756,7 @@ fn halftone(s: &Seg, c: &Ctx, w: usize, h: usize, r: &mut Rd) -> Option<Bm> {
     let mut m = Mq::new(d);
     let mut cx = vec![0; 1 << 16];
     let at = [(if tpl <= 1 { 3 } else { 2 }, -1), (-3, -1), (2, -2), (-2, -2)];
-    let mut gray = vec![0u32; gw.checked_mul(gh)?];
+    let mut gray = vec![0u32; gw.checked_mul(gh).filter(|n| *n < 1 << 26)?];
     let mut prev: Option<Bm> = None;
     let mut off = 0;
     for _ in 0..bpp {
@@ -804,7 +811,8 @@ fn segment(s: &Seg, c: &mut Ctx, pw: usize, ph: usize) -> Option<()> {
             let (_, _) = (r.u(4)?, r.u(4)?);
             r.u(8)?;
             if r.u(1)? >> 2 & 1 == 1 {
-                c.page = Bm { w: pw, h: ph, d: vec![1; pw * ph] };
+                c.page = Bm::new(pw, ph)?;
+                c.page.d.fill(1);
             }
         }
         4 | 6 | 7 | 20 | 22 | 23 | 36 | 38 | 39 | 40 | 42 | 43 => {
