@@ -1,0 +1,75 @@
+From bd7c9d1d95cb4e72586ad4d6d7769f31f354af98 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:19:38 +0000
+Subject: [PATCH] =?UTF-8?q?A=C3=B1ade=20Colibr=C3=AD=201.1.0,=20motor=20pr?=
+ =?UTF-8?q?opio=20en=20Rust=20sin=20dependencias?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011PXoxfPUTD8dVcZ67PLqjC
+---
+ medir/arena.py                   | 16 ++++++++++++++++
+ medir/contrincantes/colibri.json |  8 ++++++++
+ 2 files changed, 24 insertions(+)
+ create mode 100644 medir/contrincantes/colibri.json
+
+diff --git a/medir/arena.py b/medir/arena.py
+index 07dece7..9c9750d 100644
+--- a/medir/arena.py
++++ b/medir/arena.py
+@@ -92,6 +92,8 @@ DARKLINE_COMMIT = '68cc8303d2e0dd77fb2866a32f2da3a15361a488'
+ CENTOLLO_COMMIT = 'b3bc4213dbb85964a1bf23fdf024f2a6ba3b4449'
+ # Commit de Teseo que se compila (ver compilar); su binario `teseo` ya es el adaptador.
+ TESEO_COMMIT = 'fcff923b901d208f83e981a389638a7a22225b33'
++# Commit de Colibrí que se compila (ver compilar); su binario `colibri-arena` ya es el adaptador.
++COLIBRI_COMMIT = '220ee8966171d80acf5dd836b69e1ef88aa04e21be392cfc743b0be0a83cd4d3'
+ # Etiqueta de tinta que se compila (ver compilar).
+ TINTA_TAG = 'v0.3.1'
+ # Etiqueta de goPDF que se compila (ver compilar), commit e27490a.
+@@ -376,6 +378,19 @@ def compilar(_args):
+             '--git', 'https://github.com/aintoniodev/teseo.git', '--rev', TESEO_COMMIT,
+             '--locked', '--force', '--root', dir_teseo, '--bin', 'teseo', 'teseo']) + ' && ' +
+             shlex.join(['cp', os.path.join(dir_teseo, 'bin', 'teseo'), os.path.join(BIN, 'teseo')])]))
++        # Colibrí: motor propio en Rust sin dependencias. Se clona con git y no con `cargo install --git` porque su
++        # repositorio usa SHA-256, que el git interno de Cargo no lee (hace falta git 2.29 o posterior).
++        dir_colibri = os.path.join(LECT, 'colibri')
++        fuente_colibri = os.path.join(dir_colibri, 'fuente')
++        trabajos.append(('colibri', ['sh', '-c', ' && '.join(shlex.join(c) for c in [
++            ['rm', '-rf', fuente_colibri],
++            ['git', 'clone', '-q', 'https://github.com/albumon/colibri-pdf.git', fuente_colibri],
++            ['git', '-C', fuente_colibri, 'checkout', '-q', COLIBRI_COMMIT],
++            ['env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
++             f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}',
++             f'CARGO_TARGET_DIR={os.path.join(dir_colibri, "target")}', cargo, 'build', '--release', '--locked',
++             '--manifest-path', os.path.join(fuente_colibri, 'engine', 'Cargo.toml'), '--bin', 'colibri-arena'],
++            ['cp', os.path.join(dir_colibri, 'target', 'release', 'colibri-arena'), os.path.join(BIN, 'colibri')]])]))
+         # Tinta: visor minimalista en Rust sobre MuPDF; su binario trae el modo arena (`tinta --arena`),
+         # así que el adaptador es él mismo.
+         dir_tinta = os.path.join(LECT, 'tinta')
+@@ -735,6 +750,7 @@ TEXTO_LECTORES = """\
+ - **[Centollo PDF](https://github.com/kudedev/centollo-pdf)** 1.1.0 es un motor en Rust (Apache-2.0) con analizador, intérprete y rasterizador propios. Rasteriza por franjas en CPU con hasta 32 hilos, reparte el trabajo según la carga y reduce de forma progresiva las imágenes RGB grandes. Usa scan-inflate (Apache-2.0) y zlib-rs (Zlib) para Flate y códecs de Hayro (MIT o Apache-2.0) para CCITT, JBIG2 y JPEG 2000. Cargo compila su adaptador `centollo-arena` desde el commit fijado en `medir/arena.py`.
+ - **[Tinta](https://github.com/ivanheral/tinta)**: visor minimalista en Rust + egui, un solo ejecutable estático. Desde la v0.3.0 trae un motor propio (el crate `tinta-engine`, un rasterizador de cobertura en Rust puro) además de MuPDF: por página elige uno u otro (el suyo para contenidos sin sombreados, texto ni imágenes, y para árboles de más de 10.000 páginas; MuPDF para el resto), y desde la v0.3.1 su motor dibuja en paralelo por bandas de filas. Cargo lo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`; su binario trae el modo arena integrado (`tinta --arena`), sin adaptador aparte.
+ - **[Teseo](https://github.com/aintoniodev/teseo)** (de [@aintonio_dev](https://x.com/aintonio_dev)): motor propio en Rust (MIT), sin MuPDF ni PDFium y sin dependencias, que Cargo descarga y compila desde su repositorio, en el commit fijado en `medir/arena.py`; su binario `teseo` ya es el adaptador. Dibuja con todos los núcleos y, en macOS, reparte las rondas modulares de las funciones tipo 4 entre la CPU y la GPU (Metal, el del sistema); sin GPU, todo en la CPU, con el mismo dibujo.
++- **[Colibrí](https://github.com/albumon/colibri-pdf)**: motor propio en Rust (MIT), sin MuPDF ni PDFium y sin dependencias, que `medir/arena.py` clona en el commit fijado y compila con Cargo; su binario `colibri-arena` ya es el adaptador. Compila las funciones de tipo 4 a código de registros que evalúa 64 puntos a la vez, reparte los sombreados y las páginas pesadas entre todos los núcleos y abandona con un error si una página pasa de 42 s o de 16 GB. Lleva dentro las tipografías de sustitución de Foxit que distribuye PDFium (BSD) y la aproximación de CMYK a RGB de pdf.js (Apache-2.0).
+ - **[goPDF](https://github.com/antooro/goPDF)**: motor propio en Go puro, sin cgo, sin MuPDF ni PDFium, con su propio analizador, Deflate y rasterizador por área cubierta (la única dependencia es `golang.org/x/image`, de los autores de Go, para leer fuentes). Se clona en la etiqueta fijada en `medir/arena.py` y se compila con `go build`; su orden `gopdf` ya es el adaptador. Descomprime los flujos Deflate grandes con todos los núcleos, dibuja por franjas con todos los núcleos y compila a código ARM64 las funciones PostScript (tipo 4) que se evalúan por píxel.
+ - **[ZigZagPdf](https://github.com/Somaliadreams/ZigZagPdf)** (AGPL-3.0): motor propio en Zig 0.15.2, escrito desde la especificación, sin MuPDF ni PDFium y sin dependencias: analizador, Deflate (en paralelo para flujos enormes), intérprete, rasterizador por área, fuentes, imágenes, sombreados y transparencia. CMake lo descarga de su repositorio en la etiqueta fijada en su [adaptador](medir/adaptadores/zigzagpdf/README.md) y lo compila con Zig 0.15.2 (el del sistema o el binario oficial de ziglang.org, con su SHA-256 fijado). Dibuja con todos los núcleos. Compila las funciones PostScript (tipo 4) a un núcleo vectorial y, con un JIT propio, a código ARM64 (NEON); las cadenas modulares `(x, y) -> (y, (x + y² + k) mod d)` las reconoce por su forma algebraica y las evalúa con aritmética entera, certificada exacta al compilar (si no, usa el núcleo general).
+ - **[reader-core](https://github.com/caviri/reader-core)** ([demo web](https://caviri.github.io/reader-core/)): motor en Rust puro (AGPL-3.0, `#![forbid(unsafe_code)]`) sobre Hayro y Vello CPU multihilo, sin MuPDF ni PDFium. Cargo lo descarga y compila desde su repositorio en la etiqueta fijada en `medir/arena.py`; su binario `reader-core` ya es el adaptador. Descomprime flujos e imágenes Flate grandes por franjas y evalúa patrones recursivos y sombreados con todos los núcleos.
+diff --git a/medir/contrincantes/colibri.json b/medir/contrincantes/colibri.json
+new file mode 100644
+index 0000000..305b89f
+--- /dev/null
++++ b/medir/contrincantes/colibri.json
+@@ -0,0 +1,8 @@
++{
++  "id": "colibri",
++  "orden": 99,
++  "nota": "motor propio en Rust, sin dependencias",
++  "autor": "albumon",
++  "repo": "https://github.com/albumon/colibri-pdf",
++  "comando": "estandar"
++}
+-- 
+2.43.0
+
