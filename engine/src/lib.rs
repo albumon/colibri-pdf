@@ -1,0 +1,27 @@
+//! Colibrí: motor PDF escrito desde cero, sin dependencias.
+#![allow(clippy::many_single_char_names, clippy::type_complexity)]
+pub mod ccitt;
+pub mod cff;
+pub mod cmap;
+pub mod color;
+pub mod crypt;
+pub mod doc;
+pub mod enc;
+pub mod filter;
+pub mod font;
+pub mod image;
+pub mod interp;
+pub mod jbig2;
+pub mod jpeg;
+pub mod jpx;
+pub mod mq;
+pub mod obj;
+pub mod raster;
+pub mod shade;
+pub mod truetype;
+pub mod type1;
+pub mod annot;
+pub mod api;
+pub mod text;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;

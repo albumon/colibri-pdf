@@ -1,0 +1,1895 @@
+//! Intérprete de contenido: estado gráfico, pintura, composición y extracción de texto.
+use crate::color::Cs;
+use crate::doc::{norm, Doc};
+use crate::font::{Char, Font, Glyph};
+use crate::image::{self, bilinear, mix, mul, pack, Img};
+use crate::obj::*;
+use crate::raster::{self, IRect, Mat, Path, Raster, Seg, Sink, Stroke};
+use crate::shade::{self, night};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub struct Layer {
+    pub r: IRect,
+    pub px: Vec<u32>,
+}
+impl Layer {
+    fn new(r: IRect, c: u32) -> Layer {
+        Layer { r, px: vec![c; r.w() * r.h()] }
+    }
+    #[inline]
+    fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
+        let o = (y - self.r.y0) as usize * self.r.w();
+        &mut self.px[o + (x0 - self.r.x0) as usize..o + (x1 - self.r.x0) as usize]
+    }
+}
+/// Máscara de 8 bits; fuera de `r` vale `out`.
+pub struct Mask {
+    r: IRect,
+    a: Vec<u8>,
+    out: u8,
+}
+impl Mask {
+    #[inline]
+    fn apply(&self, y: i32, x0: i32, cov: &mut [u8]) {
+        let n = cov.len();
+        let iny = y >= self.r.y0 && y < self.r.y1;
+        let (a, b) = ((self.r.x0 - x0).clamp(0, n as i32) as usize, (self.r.x1 - x0).clamp(0, n as i32) as usize);
+        let (a, b) = if iny && a < b { (a, b) } else { (n, n) };
+        if self.out < 255 {
+            let o = self.out;
+            cov[..a].iter_mut().for_each(|c| *c = mul8(*c, o));
+            cov[b..].iter_mut().for_each(|c| *c = mul8(*c, o));
+        }
+        if a < b {
+            let o = (y - self.r.y0) as usize * self.r.w() + (x0 + a as i32 - self.r.x0) as usize;
+            for (c, m) in cov[a..b].iter_mut().zip(&self.a[o..o + b - a]) {
+                *c = mul8(*c, *m);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn mul8(a: u8, b: u8) -> u8 {
+    let t = a as u32 * b as u32 + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+#[derive(Clone)]
+struct Paint {
+    cs: Rc<Cs>,
+    rgb: [u8; 3],
+    pat: Option<(Obj, u32)>,
+}
+#[derive(Clone)]
+struct Gs {
+    ctm: Mat,
+    clip: IRect,
+    mask: Option<Rc<Mask>>,
+    smask: Option<Rc<Mask>>,
+    fill: Paint,
+    stroke: Paint,
+    line: Stroke,
+    fa: f64,
+    sa: f64,
+    blend: Blend,
+    font: Option<Rc<Font>>,
+    size: f64,
+    tc: f64,
+    tw: f64,
+    tz: f64,
+    tl: f64,
+    rise: f64,
+    mode: i64,
+    /// Funciones de transferencia por canal (/TR).
+    tr: Option<Rc<[[u8; 256]; 3]>>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Blend {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Dodge,
+    Burn,
+    Hard,
+    Soft,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+fn blend_of(n: &str) -> Option<Blend> {
+    use Blend::*;
+    Some(match n {
+        "Normal" | "Compatible" => Normal,
+        "Multiply" => Multiply,
+        "Screen" => Screen,
+        "Overlay" => Overlay,
+        "Darken" => Darken,
+        "Lighten" => Lighten,
+        "ColorDodge" => Dodge,
+        "ColorBurn" => Burn,
+        "HardLight" => Hard,
+        "SoftLight" => Soft,
+        "Difference" => Difference,
+        "Exclusion" => Exclusion,
+        "Hue" => Hue,
+        "Saturation" => Saturation,
+        "Color" => Color,
+        "Luminosity" => Luminosity,
+        _ => return None,
+    })
+}
+
+struct GlyphBm {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    a: Vec<u8>,
+}
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct GKey(u32, u32, [u32; 4], u8, u8);
+
+/// Dibuja un carácter con una fuente del sistema: 128×128, em de 96 px, origen (16, 96).
+pub type HostGlyph = fn(ch: u32, flags: u32, out: &mut [u8]) -> bool;
+
+/// Cachés que sobreviven entre páginas y escalas.
+#[derive(Default)]
+pub struct Caches {
+    fonts: RefCell<HashMap<u32, Rc<Font>>>,
+    glyphs: RefCell<HashMap<GKey, Rc<GlyphBm>>>,
+    gbytes: Cell<usize>,
+    images: RefCell<Vec<((u32, i32), Rc<Img>)>>,
+    host: RefCell<HashMap<(char, u32), Option<Rc<Img>>>>,
+    content: RefCell<Option<(usize, Rc<Vec<u8>>)>>,
+    next_id: Cell<u32>,
+    pub host_fn: Cell<Option<HostGlyph>>,
+}
+const IMG_CACHE: usize = 96 << 20;
+
+/// Carácter extraído, en puntos de página ya rotada (origen arriba a la izquierda).
+pub struct TextChar {
+    pub s: String,
+    pub x: f32,
+    pub y: f32,
+    /// Vector de avance.
+    pub dx: f32,
+    pub dy: f32,
+    pub size: f32,
+    /// 1 negrita, 2 cursiva, 4 serif, 8 monoespaciada, 16 vertical
+    pub flags: u8,
+}
+
+pub struct Render<'a> {
+    doc: &'a Doc,
+    c: &'a Caches,
+    layer: Layer,
+    rs: Raster,
+    gs: Gs,
+    stack: Vec<Gs>,
+    base: Mat,
+    night: bool,
+    nocolor: bool,
+    hidden: u32,
+    depth: u32,
+    cov: Vec<u8>,
+    src: Vec<u32>,
+    text: Option<Vec<TextChar>>,
+    page_area: f64,
+}
+
+enum Source<'b> {
+    Solid(u32),
+    Row(&'b dyn Fn(i32, i32, &mut [u32])),
+}
+
+// ---------- Destinos de cobertura ----------
+struct Solid<'a> {
+    l: &'a mut Layer,
+    c: u32,
+    opaque: bool,
+}
+impl Sink for Solid<'_> {
+    #[inline]
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+        let c = self.c;
+        let row = self.l.row(y, x0, x1);
+        if a == 255 && self.opaque {
+            row.fill(c);
+        } else {
+            let s = mul(c, a as u32);
+            let ia = 255 - (s >> 24);
+            for d in row {
+                *d = s + mul(*d, ia);
+            }
+        }
+    }
+}
+struct Cover<'a, 'b> {
+    l: &'a mut Layer,
+    cov: &'a mut Vec<u8>,
+    buf: &'a mut Vec<u32>,
+    src: &'b Source<'b>,
+    masks: [Option<&'b Mask>; 2],
+    alpha: u8,
+    blend: Blend,
+}
+impl Sink for Cover<'_, '_> {
+    #[inline]
+    fn span(&mut self, _y: i32, x0: i32, x1: i32, a: u8) {
+        let o = self.l.r.x0;
+        self.cov[(x0 - o) as usize..(x1 - o) as usize].fill(a);
+    }
+    fn row(&mut self, y: i32, x0: i32, x1: i32) {
+        let o = self.l.r.x0;
+        let cov = &mut self.cov[(x0 - o) as usize..(x1 - o) as usize];
+        composite(self.l, cov, self.buf, self.src, &self.masks, self.alpha, self.blend, y, x0);
+        cov.fill(0);
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn composite(l: &mut Layer, cov: &mut [u8], buf: &mut Vec<u32>, src: &Source, masks: &[Option<&Mask>; 2], alpha: u8, blend: Blend, y: i32, x0: i32) {
+    for m in masks.iter().flatten() {
+        m.apply(y, x0, cov);
+    }
+    if alpha < 255 {
+        cov.iter_mut().for_each(|c| *c = mul8(*c, alpha));
+    }
+    let n = cov.len();
+    if buf.len() < n {
+        buf.resize(n, 0);
+    }
+    let s = &mut buf[..n];
+    match src {
+        Source::Solid(c) => s.fill(*c),
+        Source::Row(f) => f(y, x0, s),
+    }
+    let d = l.row(y, x0, x0 + n as i32);
+    if blend == Blend::Normal {
+        // De 16 en 16: casi todo es "nada", "todo opaco" o "todo cubierto".
+        for ((d, s), c) in d.chunks_mut(16).zip(s.chunks(16)).zip(cov.chunks(16)) {
+            let (or, and) = c.iter().fold((0, 255), |(o, a), v| (o | v, a & v));
+            if or == 0 {
+                continue;
+            }
+            if and == 255 {
+                if s.iter().fold(u32::MAX, |a, p| a & p) >> 24 == 255 {
+                    d.copy_from_slice(s);
+                } else if s.iter().fold(0, |a, p| a | p) != 0 {
+                    for (d, s) in d.iter_mut().zip(s) {
+                        *d = s + mul(*d, 255 - (s >> 24));
+                    }
+                }
+                continue;
+            }
+            for ((d, s), c) in d.iter_mut().zip(s).zip(c) {
+                let p = mul(*s, *c as u32);
+                *d = p + mul(*d, 255 - (p >> 24));
+            }
+        }
+    } else {
+        for i in 0..n {
+            if cov[i] != 0 {
+                let p = mul(s[i], cov[i] as u32);
+                if p >> 24 != 0 {
+                    d[i] = blend_px(d[i], p, blend);
+                }
+            }
+        }
+    }
+}
+fn blend_px(d: u32, s: u32, b: Blend) -> u32 {
+    use Blend::*;
+    let (sa, da) = ((s >> 24) as f32 / 255., (d >> 24) as f32 / 255.);
+    let g = |p: u32, a: f32, i: u32| if a > 0. { ((p >> (8 * i) & 255) as f32 / 255. / a).min(1.) } else { 0. };
+    let cs: [f32; 3] = std::array::from_fn(|i| g(s, sa, i as u32));
+    let cb: [f32; 3] = std::array::from_fn(|i| g(d, da, i as u32));
+    let hard = |b: f32, s: f32| if s <= 0.5 { b * 2. * s } else { b + 2. * s - 1. - b * (2. * s - 1.) };
+    let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let sat = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+    let set_lum = |c: [f32; 3], l: f32| {
+        let k = l - lum(c);
+        let c = c.map(|v| v + k);
+        let (l, n, x) = (lum(c), c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        c.map(|v| {
+            let mut v = v;
+            if n < 0. {
+                v = l + (v - l) * l / (l - n);
+            }
+            if x > 1. {
+                v = l + (v - l) * (1. - l) / (x - l);
+            }
+            v
+        })
+    };
+    let set_sat = |c: [f32; 3], s: f32| {
+        let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        if x > n { c.map(|v| (v - n) * s / (x - n)) } else { [0.; 3] }
+    };
+    let r: [f32; 3] = match b {
+        Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        Color => set_lum(cs, lum(cb)),
+        Luminosity => set_lum(cb, lum(cs)),
+        _ => std::array::from_fn(|i| {
+            let (b_, s) = (cb[i], cs[i]);
+            match b {
+                Multiply => b_ * s,
+                Screen => b_ + s - b_ * s,
+                Overlay => hard(s, b_),
+                Darken => b_.min(s),
+                Lighten => b_.max(s),
+                Dodge => if b_ == 0. { 0. } else if s >= 1. { 1. } else { (b_ / (1. - s)).min(1.) },
+                Burn => if b_ >= 1. { 1. } else if s <= 0. { 0. } else { 1. - ((1. - b_) / s).min(1.) },
+                Hard => hard(b_, s),
+                Soft => {
+                    if s <= 0.5 {
+                        b_ - (1. - 2. * s) * b_ * (1. - b_)
+                    } else {
+                        let q = if b_ <= 0.25 { ((16. * b_ - 12.) * b_ + 4.) * b_ } else { b_.sqrt() };
+                        b_ + (2. * s - 1.) * (q - b_)
+                    }
+                }
+                Difference => (b_ - s).abs(),
+                Exclusion => b_ + s - 2. * b_ * s,
+                _ => s,
+            }
+        }),
+    };
+    let f = |i: usize| (((1. - sa) * da * cb[i] + (1. - da) * sa * cs[i] + sa * da * r[i]) * 255. + 0.5) as u32;
+    let a = ((sa + da - sa * da) * 255. + 0.5) as u32;
+    pack(f(0).min(a), f(1).min(a), f(2).min(a), a)
+}
+/// Tramos cubiertos y su caja exacta.
+struct Spans {
+    v: Vec<(i32, i32, i32, u8)>,
+    r: IRect,
+}
+impl Sink for Spans {
+    #[inline]
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+        self.v.push((y, x0, x1, a));
+        let r = if self.v.len() == 1 { IRect::new(x0, y, x1, y + 1) } else { self.r };
+        self.r = IRect::new(r.x0.min(x0), r.y0.min(y), r.x1.max(x1), r.y1.max(y + 1));
+    }
+}
+struct ToMask<'a> {
+    r: IRect,
+    a: &'a mut [u8],
+}
+impl Sink for ToMask<'_> {
+    #[inline]
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+        let o = (y - self.r.y0) as usize * self.r.w();
+        self.a[o + (x0 - self.r.x0) as usize..o + (x1 - self.r.x0) as usize].fill(a);
+    }
+}
+
+/// Matriz de página (puntos PDF) a dispositivo y tamaño resultante en puntos.
+pub fn page_matrix(crop: [f64; 4], rot: i32, s: f64) -> (Mat, f64, f64) {
+    let (w, h) = (crop[2] - crop[0], crop[3] - crop[1]);
+    let m = match rot {
+        90 => Mat([0., s, s, 0., -crop[1] * s, -crop[0] * s]),
+        180 => Mat([-s, 0., 0., s, crop[2] * s, -crop[1] * s]),
+        270 => Mat([0., -s, -s, 0., crop[3] * s, crop[2] * s]),
+        _ => Mat([s, 0., 0., -s, -crop[0] * s, crop[3] * s]),
+    };
+    if rot % 180 == 0 { (m, w, h) } else { (m, h, w) }
+}
+
+/// Dibuja la región `r` (en píxeles de la página completa a escala `scale`).
+pub fn render(doc: &Doc, c: &Caches, page: usize, scale: f64, r: IRect, night_mode: bool) -> Option<Layer> {
+    let p = doc.page(page)?;
+    let (m, w, h) = page_matrix(p.crop, p.rotate, scale * p.unit);
+    let white = if night_mode { night([255; 3]) } else { [255; 3] };
+    let mut x = Render::new(doc, c, r, pack(white[0] as u32, white[1] as u32, white[2] as u32, 255), m, night_mode);
+    x.page_area = w * h * (scale * p.unit).powi(2);
+    x.page(page, &p.dict);
+    Some(x.layer)
+}
+/// Extrae el texto de la página sin pintar nada.
+pub fn text(doc: &Doc, c: &Caches, page: usize) -> Option<Vec<TextChar>> {
+    let p = doc.page(page)?;
+    let (m, w, h) = page_matrix(p.crop, p.rotate, p.unit);
+    let mut x = Render::new(doc, c, IRect::new(0, 0, 0, 0), 0, m, false);
+    x.gs.clip = IRect::out([0., 0., w * p.unit, h * p.unit]);
+    x.text = Some(vec![]);
+    x.page(page, &p.dict);
+    x.text
+}
+
+fn is_rect(p: &[Seg], m: &Mat) -> Option<[f64; 4]> {
+    let mut v = vec![];
+    for s in p {
+        match *s {
+            Seg::M(x, y) if v.is_empty() => v.push(m.pt(x, y)),
+            Seg::L(x, y) if !v.is_empty() => v.push(m.pt(x, y)),
+            Seg::Z => {}
+            _ => return None,
+        }
+        if v.len() > 5 {
+            return None;
+        }
+    }
+    if v.len() == 5 && v[4] == v[0] {
+        v.pop();
+    }
+    if v.len() != 4 {
+        return None;
+    }
+    let eq = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let a = eq(v[0].1, v[1].1) && eq(v[1].0, v[2].0) && eq(v[2].1, v[3].1) && eq(v[3].0, v[0].0);
+    let b = eq(v[0].0, v[1].0) && eq(v[1].1, v[2].1) && eq(v[2].0, v[3].0) && eq(v[3].1, v[0].1);
+    (a || b).then(|| norm([v[0].0, v[0].1, v[2].0, v[2].1]))
+}
+
+impl<'a> Render<'a> {
+    fn new(doc: &'a Doc, c: &'a Caches, r: IRect, bg: u32, base: Mat, night_: bool) -> Self {
+        let k = if night_ { night([0; 3]) } else { [0; 3] };
+        let black = Paint { cs: Rc::new(Cs::Gray), rgb: k, pat: None };
+        Render {
+            doc,
+            c,
+            layer: Layer::new(r, bg),
+            rs: Raster::new(),
+            gs: Gs {
+                ctm: base,
+                clip: r,
+                mask: None,
+                smask: None,
+                fill: black.clone(),
+                stroke: black,
+                line: Stroke { width: 1., cap: 0, join: 0, miter: 10., dash: vec![], phase: 0. },
+                fa: 1.,
+                sa: 1.,
+                blend: Blend::Normal,
+                font: None,
+                size: 1.,
+                tc: 0.,
+                tw: 0.,
+                tz: 1.,
+                tl: 0.,
+                rise: 0.,
+                mode: 0,
+                tr: None,
+            },
+            stack: vec![],
+            base,
+            night: night_,
+            nocolor: false,
+            hidden: 0,
+            depth: 0,
+            cov: vec![0; r.w() + 1],
+            src: vec![],
+            text: None,
+            page_area: 0.,
+        }
+    }
+    fn page(&mut self, i: usize, d: &Rc<Dict>) {
+        // El contenido descomprimido se reutiliza entre teselas y niveles de zoom.
+        let hit = self.c.content.borrow().as_ref().filter(|c| c.0 == i).map(|c| c.1.clone());
+        let content = hit.unwrap_or_else(|| {
+            let mut b = vec![];
+            match self.doc.get(d, "Contents") {
+                Obj::Stream(s) => b = self.doc.data(&s),
+                Obj::Arr(a) => {
+                    for o in a.iter() {
+                        if let Obj::Stream(s) = self.doc.resolve(o) {
+                            b.extend(self.doc.data(&s));
+                            b.push(b'\n');
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let b = Rc::new(b);
+            *self.c.content.borrow_mut() = Some((i, b.clone()));
+            b
+        });
+        // Algunas páginas dejan parte de los recursos sólo en el nodo padre.
+        let mut res: Vec<(Name, Obj)> = vec![];
+        let mut n = d.clone();
+        for _ in 0..32 {
+            if let Some(r) = self.doc.get(&n, "Resources").dict() {
+                for (k, v) in &r.0 {
+                    if !res.iter().any(|e| e.0 == *k) {
+                        res.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            let Some(p) = self.doc.get(&n, "Parent").dict().cloned() else { break };
+            n = p;
+        }
+        let res = Some(Rc::new(Dict(res)));
+        let init = self.gs.clone();
+        // Un grupo de página se mezcla sobre fondo transparente, no sobre el papel.
+        let iso = self.text.is_none() && !self.doc.get(d, "Group").is_null() && res.as_deref().is_some_and(|r| self.has_blend(r));
+        let paper = iso.then(|| std::mem::replace(&mut self.layer, Layer::new(init.clip, 0)));
+        self.run(&content, res.as_deref());
+        self.stack.clear();
+        self.hidden = 0;
+        self.gs = init;
+        if let Some(p) = paper {
+            let l = std::mem::replace(&mut self.layer, p);
+            self.blit_layer(&l, 1.);
+        }
+        self.annots(d);
+    }
+    fn annots(&mut self, d: &Dict) {
+        let a = self.doc.get(d, "Annots");
+        let Some(a) = a.arr() else { return };
+        for o in a.iter() {
+            let o = self.doc.resolve(o);
+            let Some(an) = o.dict() else { continue };
+            let fl = self.doc.get(an, "F").int().unwrap_or(0);
+            if fl & (2 | 32) != 0 || self.doc.get(an, "Subtype").is_name("Popup") {
+                continue;
+            }
+            if an.get("OC").is_some_and(|o| !self.doc.oc_visible(o)) {
+                continue;
+            }
+            let ap = self.doc.get(an, "AP");
+            let Some(ap) = ap.dict() else {
+                if let Some(l) = crate::annot::look(self.doc, an) {
+                    let save = self.gs.clone();
+                    self.gs.fa = l.alpha;
+                    self.gs.sa = l.alpha;
+                    if l.multiply {
+                        self.gs.blend = if self.night { Blend::Screen } else { Blend::Multiply };
+                    }
+                    self.run(l.content.as_bytes(), l.res.as_deref());
+                    self.gs = save;
+                }
+                continue;
+            };
+            let mut n = self.doc.get(ap, "N");
+            if let Obj::Dict(st) = &n {
+                let s = self.doc.get(an, "AS");
+                n = s.name().map_or(Obj::Null, |s| self.doc.get(st, s));
+            }
+            let Some(f) = n.stream().cloned() else { continue };
+            let Some(r) = self.doc.nums(an, "Rect").filter(|r| r.len() == 4) else { continue };
+            let r = norm([r[0], r[1], r[2], r[3]]);
+            let bb = self.doc.nums(&f.dict, "BBox").filter(|r| r.len() == 4).map_or([0., 0., 1., 1.], |r| norm([r[0], r[1], r[2], r[3]]));
+            let t = Mat::from(&self.doc.nums(&f.dict, "Matrix").unwrap_or_default()).bbox(bb);
+            let (tw, th) = (t[2] - t[0], t[3] - t[1]);
+            if tw <= 0. || th <= 0. {
+                continue;
+            }
+            let (sx, sy) = ((r[2] - r[0]) / tw, (r[3] - r[1]) / th);
+            let save = self.gs.clone();
+            self.gs.ctm = Mat([sx, 0., 0., sy, r[0] - t[0] * sx, r[1] - t[1] * sy]).then(&self.gs.ctm);
+            self.form(&f, None);
+            self.gs = save;
+        }
+    }
+
+    // ---------- Pintura ----------
+    fn paint(&mut self, evenodd: bool, src: Source, alpha: f64) {
+        if let Some(t) = self.gs.tr.clone() {
+            let f = |p: u32| {
+                let a = p >> 24;
+                let k = |i: usize, s: u32| if a == 0 { 0 } else { t[i][((p >> s & 255) * 255 / a).min(255) as usize] as u32 * a / 255 };
+                pack(k(0, 0), k(1, 8), k(2, 16), a)
+            };
+            self.gs.tr = None;
+            match src {
+                Source::Solid(c) => self.paint(evenodd, Source::Solid(f(c)), alpha),
+                Source::Row(r) => {
+                    let g = |y: i32, x: i32, o: &mut [u32]| {
+                        r(y, x, o);
+                        o.iter_mut().for_each(|p| *p = f(*p));
+                    };
+                    self.paint(evenodd, Source::Row(&g), alpha)
+                }
+            }
+            self.gs.tr = Some(t);
+            return;
+        }
+        let gs = &self.gs;
+        let al = (alpha.clamp(0., 1.) * 255. + 0.5) as u8;
+        if let (Source::Solid(c), None, None, Blend::Normal) = (&src, &gs.mask, &gs.smask, gs.blend) {
+            let c = mul(*c, al as u32);
+            self.rs.sweep(evenodd, &mut Solid { l: &mut self.layer, c, opaque: c >> 24 == 255 });
+            return;
+        }
+        let (m, s) = (gs.mask.clone(), gs.smask.clone());
+        let mut sink =
+            Cover { l: &mut self.layer, cov: &mut self.cov, buf: &mut self.src, src: &src, masks: [m.as_deref(), s.as_deref()], alpha: al, blend: gs.blend };
+        self.rs.sweep(evenodd, &mut sink);
+    }
+    fn solid(p: &Paint) -> u32 {
+        pack(p.rgb[0] as u32, p.rgb[1] as u32, p.rgb[2] as u32, 255)
+    }
+    /// Pinta lo acumulado en el rasterizador con el color o patrón actual.
+    fn paint_cur(&mut self, evenodd: bool, stroke: bool) {
+        let p = if stroke { &self.gs.stroke } else { &self.gs.fill };
+        let a = if stroke { self.gs.sa } else { self.gs.fa };
+        match p.pat.clone() {
+            None => {
+                let c = Self::solid(p);
+                self.paint(evenodd, Source::Solid(c), a)
+            }
+            Some((pat, id)) => {
+                let rgb = p.rgb;
+                // La cobertura pasa a ser recorte y el patrón se pinta a través de él.
+                let mut sp = Spans { v: vec![], r: IRect::new(0, 0, 0, 0) };
+                self.rs.sweep(evenodd, &mut sp);
+                if sp.v.is_empty() {
+                    return;
+                }
+                let mut m = Mask { r: sp.r, a: vec![0; sp.r.w() * sp.r.h()], out: 0 };
+                let mut to = ToMask { r: m.r, a: &mut m.a };
+                sp.v.iter().for_each(|s| to.span(s.0, s.1, s.2, s.3));
+                self.pattern(&pat, id, rgb, m, a);
+            }
+        }
+    }
+    fn fill(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
+        if self.gs.clip.empty() {
+            return;
+        }
+        self.rs.begin(self.gs.clip);
+        // Los rectángulos más finos que un píxel (filetes de tablas) no deben desvanecerse.
+        if let Some(mut r) = is_rect(p, m) {
+            for i in 0..2 {
+                if r[i + 2] - r[i] < 1. {
+                    let c = (r[i] + r[i + 2]) / 2.;
+                    let (a, w) = (c.floor(), (r[i + 2] - r[i]).max(0.75));
+                    let c = c.clamp(a + w / 2., a + 1. - w / 2.);
+                    r[i] = c - w / 2.;
+                    r[i + 2] = c + w / 2.;
+                }
+            }
+            self.rs.line(r[0], r[1], r[0], r[3]);
+            self.rs.line(r[2], r[3], r[2], r[1]);
+        } else {
+            self.rs.path(p, m);
+        }
+        self.paint_cur(evenodd, false);
+    }
+    fn stroke(&mut self, p: &[Seg], m: &Mat) {
+        if self.gs.clip.empty() {
+            return;
+        }
+        self.rs.begin(self.gs.clip);
+        raster::stroke(&mut self.rs, p, m, &self.gs.line);
+        self.paint_cur(false, true);
+    }
+    fn full(&mut self) {
+        let r = self.gs.clip;
+        self.rs.begin(r);
+        self.rs.line(r.x0 as f64, r.y0 as f64, r.x0 as f64, r.y1 as f64);
+    }
+    fn clip(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
+        if let Some(r) = is_rect(p, m) {
+            // Tolerancia para que un borde casi entero no gane un píxel.
+            self.gs.clip = self.gs.clip.and(&IRect::out([r[0] + 1e-3, r[1] + 1e-3, r[2] - 1e-3, r[3] - 1e-3]));
+            return;
+        }
+        if p.is_empty() {
+            self.gs.clip = IRect::new(0, 0, 0, 0);
+            return;
+        }
+        let mut bb = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut add = |x: f64, y: f64| {
+            let q = m.pt(x, y);
+            bb = [bb[0].min(q.0), bb[1].min(q.1), bb[2].max(q.0), bb[3].max(q.1)];
+        };
+        for s in p {
+            match *s {
+                Seg::M(x, y) | Seg::L(x, y) => add(x, y),
+                Seg::C(a, b, c, d, e, f) => {
+                    add(a, b);
+                    add(c, d);
+                    add(e, f);
+                }
+                Seg::Z => {}
+            }
+        }
+        let r = self.gs.clip.and(&IRect::out(bb));
+        self.gs.clip = r;
+        if r.empty() || self.text.is_some() {
+            return;
+        }
+        let mut a = vec![0; r.w() * r.h()];
+        self.rs.begin(r);
+        self.rs.path(p, m);
+        self.rs.sweep(evenodd, &mut ToMask { r, a: &mut a });
+        if let Some(o) = &self.gs.mask {
+            for y in r.y0..r.y1 {
+                let i = (y - r.y0) as usize * r.w();
+                o.apply(y, r.x0, &mut a[i..i + r.w()]);
+            }
+        }
+        self.gs.mask = Some(Rc::new(Mask { r, a, out: 0 }));
+    }
+
+    // ---------- Patrones y degradados ----------
+    fn pattern(&mut self, pat: &Obj, id: u32, rgb: [u8; 3], m: Mask, alpha: f64) {
+        let Some(d) = pat.dict().cloned() else { return };
+        let pm = Mat::from(&self.doc.nums(&d, "Matrix").unwrap_or_default()).then(&self.base);
+        // Límites reales de la máscara.
+        let (mut bx, w) = ([i32::MAX, i32::MAX, i32::MIN, i32::MIN], m.r.w());
+        for (i, row) in m.a.chunks(w.max(1)).enumerate() {
+            if let Some(a) = row.iter().position(|v| *v > 0) {
+                let b = row.iter().rposition(|v| *v > 0).unwrap();
+                let y = m.r.y0 + i as i32;
+                bx = [bx[0].min(m.r.x0 + a as i32), bx[1].min(y), bx[2].max(m.r.x0 + b as i32 + 1), y + 1];
+            }
+        }
+        if bx[2] < bx[0] {
+            return;
+        }
+        let area = IRect::new(bx[0], bx[1], bx[2], bx[3]);
+        let save = self.gs.clone();
+        let mut m = m;
+        if let Some(o) = &self.gs.mask {
+            for (i, row) in m.a.chunks_mut(w).enumerate() {
+                o.apply(m.r.y0 + i as i32, m.r.x0, row);
+            }
+        }
+        self.gs.clip = area;
+        self.gs.mask = Some(Rc::new(m));
+        if self.doc.get(&d, "PatternType").int() == Some(2) {
+            let sh = self.doc.get(&d, "Shading");
+            if let Some(f) = shade::shader(self.doc, &sh, None, &pm, area, self.night) {
+                let bg = sh.dict().and_then(|x| Some((self.doc.nums(x, "Background")?, Cs::load(self.doc, x.get("ColorSpace")?, None)?)));
+                self.full();
+                if let Some((c, cs)) = bg {
+                    let c = cs.rgb(&c);
+                    let c = if self.night { night(c) } else { c };
+                    self.paint(false, Source::Solid(pack(c[0] as u32, c[1] as u32, c[2] as u32, 255)), alpha);
+                    self.full();
+                }
+                self.paint(false, Source::Row(&*f), alpha);
+            }
+        } else if let Obj::Stream(s) = pat {
+            self.tiling(s, id, rgb, &pm, area, alpha);
+        }
+        self.gs = save;
+    }
+    fn tiling(&mut self, s: &Rc<Stream>, _id: u32, rgb: [u8; 3], pm: &Mat, area: IRect, alpha: f64) {
+        let d = &s.dict;
+        let Some(bb) = self.doc.nums(d, "BBox").filter(|b| b.len() == 4).map(|b| norm([b[0], b[1], b[2], b[3]])) else { return };
+        let gn = |k: &str| self.doc.get(d, k).num().unwrap_or(0.).abs();
+        let (mut xs, mut ys) = (gn("XStep"), gn("YStep"));
+        if xs < 1e-6 {
+            xs = bb[2] - bb[0];
+        }
+        if ys < 1e-6 {
+            ys = bb[3] - bb[1];
+        }
+        let Some(inv) = pm.inv() else { return };
+        if self.depth > 8 || xs <= 0. || ys <= 0. {
+            return;
+        }
+        let u = inv.bbox([area.x0 as f64, area.y0 as f64, area.x1 as f64, area.y1 as f64]);
+        let (i0, i1) = (((u[0] - bb[2]) / xs).floor() as i64, ((u[2] - bb[0]) / xs).ceil() as i64);
+        let (j0, j1) = (((u[1] - bb[3]) / ys).floor() as i64, ((u[3] - bb[1]) / ys).ceil() as i64);
+        let n = (i1 - i0 + 1).saturating_mul(j1 - j0 + 1);
+        let colored = self.doc.get(d, "PaintType").int() != Some(2);
+        let res = self.doc.get(d, "Resources").dict().cloned();
+        let content = self.doc.data(s);
+        let k = if self.night { night([0; 3]) } else { [0; 3] };
+        let p = Paint { cs: Rc::new(Cs::Gray), rgb: if colored { k } else { rgb }, pat: None };
+        let setup = |g: &mut Gs| {
+            g.fill = p.clone();
+            g.stroke = p.clone();
+            g.line = Stroke { width: 1., cap: 0, join: 0, miter: 10., dash: vec![], phase: 0. };
+            g.fa = 1.;
+            g.sa = 1.;
+            g.blend = Blend::Normal;
+            g.smask = None;
+            g.mask = None;
+        };
+        let boxp = [Seg::M(bb[0], bb[1]), Seg::L(bb[2], bb[1]), Seg::L(bb[2], bb[3]), Seg::L(bb[0], bb[3]), Seg::Z];
+        let (sx, sy) = (pm.0[0].hypot(pm.0[1]), pm.0[2].hypot(pm.0[3]));
+        let (cw, ch) = ((xs * sx).abs(), (ys * sy).abs());
+        let direct = n <= 9 || cw * ch > 4e6;
+        let nc = std::mem::replace(&mut self.nocolor, !colored);
+        self.depth += 1;
+        let old = self.gs.clone();
+        if direct && n <= 4000 {
+            // Pocas repeticiones: ejecutar el contenido tal cual sobre una capa.
+            let prev = std::mem::replace(&mut self.layer, Layer::new(area, 0));
+            let cov = std::mem::replace(&mut self.cov, vec![0; area.w() + 1]);
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    self.gs = old.clone();
+                    setup(&mut self.gs);
+                    self.gs.clip = area;
+                    self.gs.ctm = Mat([1., 0., 0., 1., i as f64 * xs, j as f64 * ys]).then(pm);
+                    let m = self.gs.ctm;
+                    self.clip(&boxp, &m, false);
+                    if !self.gs.clip.empty() {
+                        self.sub(&content, res.as_deref(), m);
+                    }
+                }
+            }
+            self.gs = old;
+            self.cov = cov;
+            let l = std::mem::replace(&mut self.layer, prev);
+            self.blit_layer(&l, alpha);
+        } else {
+            // Celda única a resolución de dispositivo, muestreada con módulo.
+            let (w, h) = ((cw.round().max(1.)) as i32, (ch.round().max(1.)) as i32);
+            let cell = IRect::new(0, 0, w, h);
+            let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, 0., 0.]);
+            let prev = std::mem::replace(&mut self.layer, Layer::new(cell, 0));
+            let cov = std::mem::replace(&mut self.cov, vec![0; w as usize + 1]);
+            // El BBox puede exceder el paso: pintar también los vecinos.
+            let (a0, a1) = ((bb[0] / xs).floor() as i64, (bb[2] / xs).ceil() as i64 - 1);
+            let (b0, b1) = ((bb[1] / ys).floor() as i64, (bb[3] / ys).ceil() as i64 - 1);
+            for j in -b1.min(b0 + 4)..=-b0 {
+                for i in -a1.min(a0 + 4)..=-a0 {
+                    self.gs = old.clone();
+                    setup(&mut self.gs);
+                    self.gs.clip = cell;
+                    let m = Mat([1., 0., 0., 1., i as f64 * xs, j as f64 * ys]).then(&to);
+                    self.gs.ctm = m;
+                    self.clip(&boxp, &m, false);
+                    self.sub(&content, res.as_deref(), m);
+                }
+            }
+            self.gs = old;
+            self.cov = cov;
+            let l = std::mem::replace(&mut self.layer, prev);
+            let q = inv.then(&to);
+            let f = |y: i32, x0: i32, o: &mut [u32]| {
+                let (wf, hf) = (w as f64, h as f64);
+                let wrap = |v: f64, m: f64| if v >= 0. && v < m { v } else { (v - m * (v / m).floor()).clamp(0., m - 1e-6) };
+                let (u, v) = q.pt(x0 as f64 + 0.5, y as f64 + 0.5);
+                let (mut u, mut v) = (wrap(u, wf), wrap(v, hf));
+                if q.0[1].abs() < 1e-12 {
+                    let row = &l.px[v as usize * w as usize..][..w as usize];
+                    for p in o.iter_mut() {
+                        *p = row[u as usize];
+                        u = wrap(u + q.0[0], wf);
+                    }
+                } else {
+                    for p in o.iter_mut() {
+                        *p = l.px[v as usize * w as usize + u as usize];
+                        u = wrap(u + q.0[0], wf);
+                        v = wrap(v + q.0[1], hf);
+                    }
+                }
+            };
+            self.full();
+            self.paint(false, Source::Row(&f), alpha);
+        }
+        self.depth -= 1;
+        self.nocolor = nc;
+    }
+    /// Ejecuta contenido anidado con su propia matriz base (la usan los patrones).
+    fn sub(&mut self, b: &[u8], res: Option<&Dict>, base: Mat) {
+        let st = std::mem::take(&mut self.stack);
+        let ob = std::mem::replace(&mut self.base, base);
+        self.run(b, res);
+        self.base = ob;
+        self.stack = st;
+    }
+    fn blit_layer(&mut self, l: &Layer, alpha: f64) {
+        let c = self.gs.clip;
+        self.gs.clip = c.and(&l.r);
+        if !self.gs.clip.empty() {
+            self.full();
+            let f = |y: i32, x0: i32, o: &mut [u32]| {
+                let p = (y - l.r.y0) as usize * l.r.w() + (x0 - l.r.x0) as usize;
+                o.copy_from_slice(&l.px[p..p + o.len()]);
+            };
+            self.paint(false, Source::Row(&f), alpha);
+        }
+        self.gs.clip = c;
+    }
+
+    // ---------- Formularios y grupos ----------
+    fn has_blend(&self, res: &Dict) -> bool {
+        let g = self.doc.get(res, "ExtGState");
+        g.dict().is_some_and(|g| {
+            g.0.iter().any(|e| {
+                self.doc.resolve(&e.1).dict().is_some_and(|d| !matches!(self.doc.get(d, "BM"), Obj::Null) && !self.doc.get(d, "BM").is_name("Normal"))
+            })
+        })
+    }
+    fn form(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
+        if self.depth > 24 || self.gs.clip.empty() {
+            return;
+        }
+        let d = f.dict.clone();
+        let res = self.doc.get(&d, "Resources").dict().cloned();
+        let res = res.as_deref().or(pres);
+        let save = self.gs.clone();
+        let m = Mat::from(&self.doc.nums(&d, "Matrix").unwrap_or_default());
+        self.gs.ctm = m.then(&self.gs.ctm);
+        let ctm = self.gs.ctm;
+        if let Some(b) = self.doc.nums(&d, "BBox").filter(|b| b.len() == 4) {
+            self.clip(&[Seg::M(b[0], b[1]), Seg::L(b[2], b[1]), Seg::L(b[2], b[3]), Seg::L(b[0], b[3]), Seg::Z], &ctm, false);
+        }
+        if !self.gs.clip.empty() {
+            let grp = self.doc.get(&d, "Group");
+            let g = &self.gs;
+            let needs = self.text.is_none()
+                && grp.dict().is_some_and(|x| {
+                    g.fa < 1.
+                        || g.blend != Blend::Normal
+                        || g.smask.is_some()
+                        || (matches!(self.doc.get(x, "I"), Obj::Bool(true)) && res.is_some_and(|r| self.has_blend(r)))
+                });
+            let b = self.doc.data(f);
+            self.depth += 1;
+            if needs {
+                let r = self.gs.clip;
+                let outer = self.gs.clone();
+                // Grupo no aislado con mezclas dentro: pinta sobre una copia del fondo
+                // y después se interpola entre fondo y copia.
+                let over = outer.blend == Blend::Normal
+                    && grp.dict().is_some_and(|x| !matches!(self.doc.get(x, "I"), Obj::Bool(true)))
+                    && res.is_some_and(|r| self.has_blend(r));
+                let mut fresh = Layer::new(r, 0);
+                if over {
+                    for y in r.y0..r.y1 {
+                        fresh.row(y, r.x0, r.x1).copy_from_slice(self.layer.row(y, r.x0, r.x1));
+                    }
+                }
+                let prev = std::mem::replace(&mut self.layer, fresh);
+                let cov = std::mem::replace(&mut self.cov, vec![0; r.w() + 1]);
+                self.gs.mask = None;
+                self.gs.smask = None;
+                self.gs.fa = 1.;
+                self.gs.sa = 1.;
+                self.gs.blend = Blend::Normal;
+                self.sub(&b, res, ctm);
+                self.gs = outer;
+                self.cov = cov;
+                let mut l = std::mem::replace(&mut self.layer, prev);
+                if over {
+                    let al = (self.gs.fa.clamp(0., 1.) * 255. + 0.5) as u8;
+                    let mut m = vec![0u8; r.w()];
+                    for y in r.y0..r.y1 {
+                        m.fill(al);
+                        for k in [&self.gs.mask, &self.gs.smask].into_iter().flatten() {
+                            k.apply(y, r.x0, &mut m);
+                        }
+                        for ((d, s), &a) in self.layer.row(y, r.x0, r.x1).iter_mut().zip(l.row(y, r.x0, r.x1)).zip(&m) {
+                            *d = mul(*d, 255 - a as u32) + mul(*s, a as u32);
+                        }
+                    }
+                } else {
+                    self.blit_layer(&l, self.gs.fa);
+                }
+            } else {
+                let base = if grp.dict().is_some() { ctm } else { self.base };
+                // La matriz base de los patrones es la del contenido que los usa.
+                let _ = base;
+                self.sub(&b, res, ctm);
+            }
+            self.depth -= 1;
+        }
+        self.gs = save;
+    }
+    fn soft_mask(&mut self, d: &Dict) -> Option<Rc<Mask>> {
+        let g = self.doc.get(d, "G");
+        let f = g.stream()?.clone();
+        let r = self.gs.clip;
+        if r.empty() || self.depth > 12 {
+            return None;
+        }
+        let lum = !self.doc.get(d, "S").is_name("Alpha");
+        if lum && d.get("BC").is_none() && self.doc.data(&f).len() < 6 && self.doc.get(&f.dict, "Group").dict().is_some_and(|g| self.doc.get(g, "CS").is_name("DeviceCMYK")) {
+            return None; // Máscara CMYK vacía («q Q»): los visores la ignoran.
+        }
+        let tr = d.get("TR").and_then(|o| crate::color::Func::load(self.doc, o));
+        let mut bc = 0u8;
+        if lum {
+            let cs = self.doc.get(&f.dict, "Group").dict().and_then(|g| Cs::load(self.doc, g.get("CS")?, None));
+            if let (Some(c), Some(cs)) = (self.doc.nums(d, "BC"), cs) {
+                let c = cs.rgb(&c);
+                bc = ((c[0] as u32 * 77 + c[1] as u32 * 151 + c[2] as u32 * 28) >> 8) as u8;
+            }
+        }
+        let save = self.gs.clone();
+        let prev = std::mem::replace(&mut self.layer, Layer::new(r, 0));
+        let cov = std::mem::replace(&mut self.cov, vec![0; r.w() + 1]);
+        let nt = std::mem::replace(&mut self.night, false);
+        let k = Paint { cs: Rc::new(Cs::Gray), rgb: [0; 3], pat: None };
+        self.gs.mask = None;
+        self.gs.smask = None;
+        self.gs.fa = 1.;
+        self.gs.sa = 1.;
+        self.gs.blend = Blend::Normal;
+        self.gs.fill = k.clone();
+        self.gs.stroke = k;
+        self.form(&f, None);
+        self.gs = save;
+        self.night = nt;
+        self.cov = cov;
+        let l = std::mem::replace(&mut self.layer, prev);
+        let map: Vec<u8> = (0..256).map(|v| tr.as_ref().map_or(v as u8, |f| (f.eval(&[v as f64 / 255.]).first().copied().unwrap_or(0.).clamp(0., 1.) * 255. + 0.5) as u8)).collect();
+        let out = map[if lum { bc as usize } else { 0 }];
+        let mut a = vec![out; l.px.len()];
+        for (o, p) in a.chunks_mut(64).zip(l.px.chunks(64)) {
+            if p.iter().fold(0, |a, p| a | p) == 0 {
+                continue;
+            }
+            for (o, p) in o.iter_mut().zip(p) {
+                let al = p >> 24;
+                let v = if lum { (((p & 255) * 77 + (p >> 8 & 255) * 151 + (p >> 16 & 255) * 28) >> 8) + bc as u32 * (255 - al) / 255 } else { al };
+                *o = map[v.min(255) as usize];
+            }
+        }
+        Some(Rc::new(Mask { r, a, out }))
+    }
+
+    // ---------- Imágenes ----------
+    fn image(&mut self, s: &Rc<Stream>, res: Option<&Dict>) {
+        if self.gs.clip.empty() || self.text.is_some() {
+            return;
+        }
+        let ctm = self.gs.ctm;
+        let bb = ctm.bbox([0., 0., 1., 1.]);
+        if IRect::out(bb).and(&self.gs.clip).empty() {
+            return;
+        }
+        let w = self.doc.get2(&s.dict, "Width", "W").num().unwrap_or(1.);
+        let h = self.doc.get2(&s.dict, "Height", "H").num().unwrap_or(1.);
+        let (dw, dh) = (ctm.0[0].hypot(ctm.0[1]).max(0.5), ctm.0[2].hypot(ctm.0[3]).max(0.5));
+        let known = !self.doc.get2(&s.dict, "Width", "W").is_null();
+        let scale = if known { (w / dw).min(h / dh).clamp(1. / 64., 64.) } else { 1. };
+        let key = (s.id.0, (scale.log2() * 4.).floor() as i32);
+        let hit = if s.id.0 > 0 { self.c.images.borrow().iter().position(|e| e.0 == key) } else { None };
+        let img = if let Some(i) = hit {
+            let mut c = self.c.images.borrow_mut();
+            let e = c.remove(i);
+            c.push(e.clone());
+            e.1
+        } else {
+            let Some(i) = image::load(self.doc, s, res, scale) else { return };
+            let i = Rc::new(i);
+            if s.id.0 > 0 {
+                let mut c = self.c.images.borrow_mut();
+                c.push((key, i.clone()));
+                let mut tot: usize = c.iter().map(|e| e.1.px.len() * 4).sum();
+                while tot > IMG_CACHE && c.len() > 1 {
+                    tot -= c.remove(0).1.px.len() * 4;
+                }
+            }
+            i
+        };
+        let mut conv = None;
+        if self.night && !img.stencil && (bb[2] - bb[0]) * (bb[3] - bb[1]) > self.page_area * 0.5 {
+            // Página escaneada: si es papel claro, también se oscurece.
+            let step = (img.px.len() / 4096).max(1);
+            let (mut t, mut n) = (0u32, 0u32);
+            for p in img.px.iter().step_by(step) {
+                t += (p & 255) + (p >> 8 & 255) + (p >> 16 & 255);
+                n += 3;
+            }
+            if t / n > 170 {
+                let px = img.px.iter().map(|p| { let c = night([*p as u8, (p >> 8) as u8, (p >> 16) as u8]); pack(c[0] as u32, c[1] as u32, c[2] as u32, 255) }).collect();
+                conv = Some(Img { w: img.w, h: img.h, px, stencil: false });
+            }
+        }
+        let smooth = matches!(self.doc.get2(&s.dict, "Interpolate", "I"), Obj::Bool(true));
+        self.draw_img(conv.as_ref().unwrap_or(&img), &ctm, true, smooth);
+    }
+    fn draw_img(&mut self, img: &Img, ctm: &Mat, snap: bool, smooth: bool) {
+        let bb = ctm.bbox([0., 0., 1., 1.]);
+        let axis = ctm.0[1].abs() < 1e-6 && ctm.0[2].abs() < 1e-6 || ctm.0[0].abs() < 1e-6 && ctm.0[3].abs() < 1e-6;
+        let mut m = *ctm;
+        if axis && snap {
+            // Ajustar a píxeles enteros: las imágenes troceadas no dejan costuras.
+            let r = IRect::out([bb[0] + 0.01, bb[1] + 0.01, bb[2] - 0.01, bb[3] - 0.01]);
+            let (w, h) = ((bb[2] - bb[0]).max(1e-9), (bb[3] - bb[1]).max(1e-9));
+            let f = Mat([
+                r.w().max(1) as f64 / w, 0., 0., r.h().max(1) as f64 / h,
+                r.x0 as f64 - bb[0] * r.w().max(1) as f64 / w,
+                r.y0 as f64 - bb[1] * r.h().max(1) as f64 / h,
+            ]);
+            m = m.then(&f);
+        }
+        let Some(inv) = m.inv() else { return };
+        self.rs.begin(self.gs.clip);
+        self.rs.path(&[Seg::M(0., 0.), Seg::L(1., 0.), Seg::L(1., 1.), Seg::L(0., 1.), Seg::Z], &m);
+        let (iw, ih) = (img.w as f64, img.h as f64);
+        let q = inv.then(&Mat([iw, 0., 0., -ih, 0., ih]));
+        // Reducción residual entre 1× y 2×: promediar 2×2 muestras evita el dentado.
+        let step = (q.0[0].hypot(q.0[1])).max(q.0[2].hypot(q.0[3]));
+        let one = q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9 && (q.0[0] - 1.).abs() < 1e-6 && (q.0[3] - 1.).abs() < 1e-6;
+        let col = Self::solid(&self.gs.fill);
+        let st = img.stencil;
+        // Muestras diminutas muy ampliadas (muestrarios, códigos QR): bordes nítidos.
+        let hard = !smooth && if st { step < 0.15 && img.w * img.h < 1024 } else { step < 0.4 && (step < 0.15 || img.w * img.h < 40_000) };
+        let two = step > 1.25;
+        let clip = self.gs.clip;
+        let sep = (!one && !hard && q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9).then(|| {
+            let taps = 1 + two as usize;
+            let mut t = Vec::with_capacity(clip.w() * taps);
+            let (mut lo, mut hi) = (usize::MAX, 0);
+            for x in clip.x0..clip.x1 {
+                let u = q.pt(x as f64 + 0.5, 0.).0;
+                for k in 0..taps {
+                    let s = crate::image::tap(if two { u + (k as f64 - 0.5) * q.0[0].abs() / 2. } else { u }, img.w);
+                    lo = lo.min(s.0 as usize);
+                    hi = hi.max(s.1 as usize + 1);
+                    t.push(s);
+                }
+            }
+            (t, lo.min(hi), hi, RefCell::new((vec![0u32; hi], vec![0u32; hi])))
+        });
+        let f = |y: i32, x0: i32, o: &mut [u32]| {
+            let (mut u, mut v) = q.pt(x0 as f64 + 0.5, y as f64 + 0.5);
+            let (du, dv) = (q.0[0], q.0[1]);
+            if let Some((tab, lo, hi, buf)) = &sep {
+                let (r1, r2) = &mut *buf.borrow_mut();
+                let (lo, hi) = (*lo, *hi);
+                let line = |v: f64, r: &mut [u32]| {
+                    let (a, b, t) = crate::image::tap(v, img.h);
+                    let (a, b) = (a as usize * img.w, b as usize * img.w);
+                    crate::image::mix_rows(&img.px[a + lo..a + hi], &img.px[b + lo..b + hi], t, &mut r[lo..hi]);
+                };
+                let k = (x0 - clip.x0) as usize;
+                if two {
+                    let d = q.0[3].abs() / 4.;
+                    line(v - d, r1);
+                    line(v + d, r2);
+                    crate::image::avg_rows(&mut r1[lo..hi], &r2[lo..hi]);
+                    for (p, t) in o.iter_mut().zip(tab[k * 2..].chunks_exact(2)) {
+                        let g = |t: &(u32, u32, u32)| mix(r1[t.0 as usize], r1[t.1 as usize], t.2);
+                        let (a, b) = (g(&t[0]), g(&t[1]));
+                        *p = (a & b) + ((a ^ b) >> 1 & 0x7f7f7f7f);
+                    }
+                } else {
+                    line(v, r1);
+                    for (p, t) in o.iter_mut().zip(&tab[k..]) {
+                        *p = mix(r1[t.0 as usize], r1[t.1 as usize], t.2);
+                    }
+                }
+            } else if one {
+                let r = (v.max(0.) as usize).min(img.h - 1) * img.w;
+                for (i, p) in o.iter_mut().enumerate() {
+                    *p = img.px[r + ((u + i as f64).max(0.) as usize).min(img.w - 1)];
+                }
+            } else if hard {
+                for p in o.iter_mut() {
+                    *p = img.px[(v.max(0.) as usize).min(img.h - 1) * img.w + (u.max(0.) as usize).min(img.w - 1)];
+                    u += du;
+                    v += dv;
+                }
+            } else if two {
+                let (ax, ay, bx, by) = ((q.0[0] / 4.) as f32, (q.0[1] / 4.) as f32, (q.0[2] / 4.) as f32, (q.0[3] / 4.) as f32);
+                for p in o.iter_mut() {
+                    let (x, y) = (u as f32, v as f32);
+                    let s = [bilinear(img, x - ax - bx, y - ay - by), bilinear(img, x + ax - bx, y + ay - by), bilinear(img, x - ax + bx, y - ay + by), bilinear(img, x + ax + bx, y + ay + by)];
+                    let rb: u32 = s.iter().map(|s| s & 0xff00ff).sum::<u32>() + 0x20002;
+                    let ag: u32 = s.iter().map(|s| s >> 8 & 0xff00ff).sum::<u32>() + 0x20002;
+                    *p = (rb >> 2 & 0xff00ff) | (ag << 6 & 0xff00ff00);
+                    u += du;
+                    v += dv;
+                }
+            } else {
+                for p in o.iter_mut() {
+                    *p = bilinear(img, u as f32, v as f32);
+                    u += du;
+                    v += dv;
+                }
+            }
+            if st {
+                o.iter_mut().for_each(|p| *p = mul(col, *p >> 24));
+            }
+        };
+        if st && self.gs.fill.pat.is_some() {
+            // Plantilla rellena con patrón: la imagen es la máscara.
+            let r = self.gs.clip;
+            let mut l = Layer::new(r, 0);
+            let mut cov = vec![0; r.w() + 1];
+            let mut buf = vec![];
+            let src = Source::Row(&f);
+            self.rs.sweep(false, &mut Cover { l: &mut l, cov: &mut cov, buf: &mut buf, src: &src, masks: [None, None], alpha: 255, blend: Blend::Normal });
+            let mk = Mask { r, a: l.px.iter().map(|p| (p >> 24) as u8).collect(), out: 0 };
+            let (pat, id) = self.gs.fill.pat.clone().unwrap();
+            let (rgb, a) = (self.gs.fill.rgb, self.gs.fa);
+            self.pattern(&pat, id, rgb, mk, a);
+            return;
+        }
+        let a = self.gs.fa;
+        self.paint(false, Source::Row(&f), a);
+    }
+
+    // ---------- Texto ----------
+    fn font(&mut self, o: &Obj) -> Option<Rc<Font>> {
+        let id = if let Obj::Ref(n, _) = o { *n } else { 0 };
+        if id > 0 {
+            if let Some(f) = self.c.fonts.borrow().get(&id) {
+                return Some(f.clone());
+            }
+        }
+        let r = self.doc.resolve(o);
+        let d = r.dict()?;
+        self.c.next_id.set(self.c.next_id.get() + 1);
+        let f = Rc::new(Font::load(self.doc, d, self.c.next_id.get()));
+        if id > 0 {
+            self.c.fonts.borrow_mut().insert(id, f.clone());
+        }
+        Some(f)
+    }
+    fn show(&mut self, s: &[u8], tm: &mut Mat, tclip: &mut Path, res: Option<&Dict>) {
+        let Some(font) = self.gs.font.clone() else { return };
+        let (size, tz, rise) = (self.gs.size, self.gs.tz, self.gs.rise);
+        let (tc, tw) = (self.gs.tc, self.gs.tw);
+        let ctm = self.gs.ctm;
+        let vis = self.hidden == 0;
+        let f = font.clone();
+        font.chars(s, |c| {
+            let adv = if f.vertical { c.w * size + tc + if c.space { tw } else { 0. } } else { (c.w * size + tc + if c.space { tw } else { 0. }) * tz };
+            let mut m = Mat([size * tz, 0., 0., size, 0., rise]).then(tm).then(&ctm);
+            if f.vertical {
+                m = Mat([1., 0., 0., 1., -c.v.0, -c.v.1]).then(&m);
+            }
+            if self.text.is_some() {
+                self.record(&f, &c, &m, tm, &ctm, size, tz);
+            } else if vis {
+                self.draw_char(&f, &c, &m, tclip, res);
+            }
+            *tm = if f.vertical { Mat([1., 0., 0., 1., 0., adv]) } else { Mat([1., 0., 0., 1., adv, 0.]) }.then(tm);
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record(&mut self, f: &Font, c: &Char, m: &Mat, tm: &Mat, ctm: &Mat, size: f64, tz: f64) {
+        let Some(s) = f.unicode(c) else { return };
+        let t = tm.then(ctm).0;
+        let (dx, dy) = if f.vertical { (t[2] * c.w * size, t[3] * c.w * size) } else { (t[0] * c.w * size * tz, t[1] * c.w * size * tz) };
+        let h = match &f.type3 {
+            // En Type 3 el cuerpo depende de la matriz de la fuente.
+            Some(t3) => m.0[2].hypot(m.0[3]) * (t3.matrix.0[3].abs() * 1000.).clamp(0.2, 20.).min(1.),
+            None => m.0[2].hypot(m.0[3]),
+        };
+        let (x, y) = (m.0[4], m.0[5]);
+        let r = self.gs.clip;
+        if !(h > 0.) || x < r.x0 as f64 - 2. || x > r.x1 as f64 + 2. || y < r.y0 as f64 - 2. || y > r.y1 as f64 + h + 2. {
+            return;
+        }
+        let flags = f.bold as u8 | (f.italic as u8) << 1 | (f.serif as u8) << 2 | (f.mono as u8) << 3 | (f.vertical as u8) << 4;
+        if let Some(t) = &mut self.text {
+            t.push(TextChar { s, x: x as f32, y: y as f32, dx: dx as f32, dy: dy as f32, size: h as f32, flags });
+        }
+    }
+    fn draw_char(&mut self, f: &Rc<Font>, c: &Char, m: &Mat, tclip: &mut Path, res: Option<&Dict>) {
+        let mode = self.gs.mode;
+        if f.type3.is_some() {
+            if mode != 3 {
+                self.type3(f, c, m, res);
+            }
+            return;
+        }
+        if mode == 3 {
+            return;
+        }
+        let (x, y) = (m.0[4], m.0[5]);
+        let em = m.0[0].hypot(m.0[1]).max(m.0[2].hypot(m.0[3]));
+        let r = self.gs.clip;
+        let ext = em * 2.5;
+        if x + ext < r.x0 as f64 || x - ext > r.x1 as f64 || y + ext < r.y0 as f64 || y - ext > r.y1 as f64 || !em.is_finite() {
+            return;
+        }
+        let small = em < 96. && self.gs.tr.is_none() && mode == 0 && self.gs.fill.pat.is_none();
+        if small && em > 0. {
+            // Ruta rápida: mapa de bits en caché con posición a 1/4 de píxel.
+            let (qx, qy) = ((x * 4.).round(), (y * 4.).round());
+            let (sx, sy) = (qx.rem_euclid(4.) as u8, qy.rem_euclid(4.) as u8);
+            let b = |i: usize| (m.0[i] as f32).to_bits();
+            let k = GKey(f.id, c.cid, [b(0), b(1), b(2), b(3)], sx, sy);
+            let hit = self.c.glyphs.borrow().get(&k).cloned();
+            let g = match hit {
+                Some(g) => g,
+                None => {
+                    let g = f.glyph(c);
+                    let Glyph::Path(p) = &*g else {
+                        self.host_glyph(&g, f, m);
+                        return;
+                    };
+                    let q = Mat([m.0[0], m.0[1], m.0[2], m.0[3], sx as f64 / 4., sy as f64 / 4.]);
+                    let g = Rc::new(self.glyph_bm(p, &q));
+                    self.cache_glyph(k, g.clone());
+                    g
+                }
+            };
+            self.blit_glyph(&g, (qx / 4.).floor() as i32, (qy / 4.).floor() as i32);
+            return;
+        }
+        let g = f.glyph(c);
+        let Glyph::Path(p) = &*g else {
+            self.host_glyph(&g, f, m);
+            return;
+        };
+        if p.is_empty() {
+            return;
+        }
+        if matches!(mode, 0 | 2 | 4 | 6) {
+            self.fill(p, m, false);
+        }
+        if matches!(mode, 1 | 2 | 5 | 6) {
+            // El grosor está en unidades de usuario, el contorno en em.
+            let k = m.scale() / self.gs.ctm.scale().max(1e-12);
+            let old = self.gs.line.clone();
+            self.gs.line.width /= k.max(1e-12);
+            self.gs.line.dash.iter_mut().for_each(|d| *d /= k.max(1e-12));
+            self.stroke(p, m);
+            self.gs.line = old;
+        }
+        if mode >= 4 {
+            tclip.extend(p.iter().map(|s| match *s {
+                Seg::M(x, y) => { let p = m.pt(x, y); Seg::M(p.0, p.1) }
+                Seg::L(x, y) => { let p = m.pt(x, y); Seg::L(p.0, p.1) }
+                Seg::C(a, b, c, d, e, f) => { let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f)); Seg::C(p.0, p.1, q.0, q.1, r.0, r.1) }
+                Seg::Z => Seg::Z,
+            }));
+        }
+    }
+    fn cache_glyph(&self, k: GKey, g: Rc<GlyphBm>) {
+        let n = self.c.gbytes.get() + g.a.len() + 96;
+        let mut c = self.c.glyphs.borrow_mut();
+        if n > 24 << 20 {
+            c.clear();
+            self.c.gbytes.set(0);
+        } else {
+            self.c.gbytes.set(n);
+        }
+        c.insert(k, g);
+    }
+    fn glyph_bm(&mut self, p: &[Seg], m: &Mat) -> GlyphBm {
+        let mut bb = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut add = |x: f64, y: f64| {
+            let q = m.pt(x, y);
+            bb = [bb[0].min(q.0), bb[1].min(q.1), bb[2].max(q.0), bb[3].max(q.1)];
+        };
+        for s in p {
+            match *s {
+                Seg::M(x, y) | Seg::L(x, y) => add(x, y),
+                Seg::C(a, b, c, d, e, f) => {
+                    add(a, b);
+                    add(c, d);
+                    add(e, f)
+                }
+                Seg::Z => {}
+            }
+        }
+        if bb[2] < bb[0] || !(bb[2] - bb[0] < 4000.) || !(bb[3] - bb[1] < 4000.) {
+            return GlyphBm { x: 0, y: 0, w: 0, h: 0, a: vec![] };
+        }
+        let r = IRect::out(bb);
+        let mut a = vec![0; r.w() * r.h()];
+        self.rs.begin(r);
+        self.rs.path(p, m);
+        self.rs.sweep(false, &mut ToMask { r, a: &mut a });
+        GlyphBm { x: r.x0, y: r.y0, w: r.w() as i32, h: r.h() as i32, a }
+    }
+    fn blit_glyph(&mut self, g: &GlyphBm, x: i32, y: i32) {
+        let r = IRect::new(x + g.x, y + g.y, x + g.x + g.w, y + g.y + g.h);
+        let v = r.and(&self.gs.clip);
+        if v.empty() {
+            return;
+        }
+        let mut col = Self::solid(&self.gs.fill);
+        if let Some(t) = &self.gs.tr {
+            col = pack(t[0][(col & 255) as usize] as u32, t[1][(col >> 8 & 255) as usize] as u32, t[2][(col >> 16 & 255) as usize] as u32, 255);
+        }
+        let al = (self.gs.fa.clamp(0., 1.) * 255. + 0.5) as u8;
+        let plain = self.gs.mask.is_none() && self.gs.smask.is_none() && self.gs.blend == Blend::Normal;
+        let c = mul(col, al as u32);
+        let (m, s) = (self.gs.mask.clone(), self.gs.smask.clone());
+        for yy in v.y0..v.y1 {
+            let o = (yy - r.y0) as usize * g.w as usize;
+            let a = &g.a[o + (v.x0 - r.x0) as usize..o + (v.x1 - r.x0) as usize];
+            if plain {
+                let d = self.layer.row(yy, v.x0, v.x1);
+                for (d, &a) in d.iter_mut().zip(a) {
+                    if a == 255 && al == 255 {
+                        *d = c;
+                    } else if a > 0 {
+                        let s = mul(c, a as u32);
+                        *d = s + mul(*d, 255 - (s >> 24));
+                    }
+                }
+            } else {
+                let cov = &mut self.cov[..a.len()];
+                cov.copy_from_slice(a);
+                composite(&mut self.layer, cov, &mut self.src, &Source::Solid(col), &[m.as_deref(), s.as_deref()], al, self.gs.blend, yy, v.x0);
+                cov.fill(0);
+            }
+        }
+    }
+    fn host_glyph(&mut self, g: &Glyph, f: &Font, m: &Mat) {
+        let Glyph::Host(ch) = g else { return };
+        let Some(hf) = self.c.host_fn.get() else { return };
+        let fl = f.bold as u32 | (f.italic as u32) << 1 | (f.serif as u32) << 2 | (f.mono as u32) << 3;
+        let img = self.c.host.borrow().get(&(*ch, fl)).cloned();
+        let img = img.unwrap_or_else(|| {
+            let mut a = vec![0u8; 128 * 128];
+            let r = hf(*ch as u32, fl, &mut a).then(|| Rc::new(Img { w: 128, h: 128, px: a.iter().map(|&v| pack(v as u32, v as u32, v as u32, v as u32)).collect(), stencil: true }));
+            self.c.host.borrow_mut().insert((*ch, fl), r.clone());
+            r
+        });
+        if let Some(i) = img {
+            const E: f64 = 128. / 96.;
+            let q = Mat([E, 0., 0., E, -16. / 96., -32. / 96.]).then(m);
+            self.draw_img(&i, &q, false, true);
+        }
+    }
+    fn type3(&mut self, f: &Rc<Font>, c: &Char, m: &Mat, res: Option<&Dict>) {
+        let t = f.type3.as_ref().unwrap();
+        let Some(Some(p)) = t.procs.get(c.code as usize) else { return };
+        if self.depth > 6 {
+            return;
+        }
+        let m = t.matrix.then(m);
+        let b = |i: usize| (m.0[i] as f32).to_bits();
+        let (qx, qy) = ((m.0[4] * 4.).round(), (m.0[5] * 4.).round());
+        let (sx, sy) = (qx.rem_euclid(4.) as u8, qy.rem_euclid(4.) as u8);
+        let k = GKey(f.id, c.code, [b(0), b(1), b(2), b(3)], sx, sy);
+        let (ox, oy) = ((qx / 4.).floor() as i32, (qy / 4.).floor() as i32);
+        if let Some(g) = self.c.glyphs.borrow().get(&k).cloned() {
+            if self.gs.fill.pat.is_none() {
+                self.blit_glyph(&g, ox, oy);
+                return;
+            }
+        }
+        let content = self.doc.data(p);
+        let r = t.res.as_deref().or(res);
+        // ¿Glifo sin color propio (d1)? Entonces se puede cachear como máscara.
+        let mut l = Lexer::new(&content, 0);
+        l.content = true;
+        let mut st = vec![];
+        let mut d1 = None;
+        while let Some(o) = l.obj() {
+            if let Some(op) = o.op() {
+                if op == b"d1" && st.len() >= 6 {
+                    d1 = Some(st.clone());
+                }
+                break;
+            }
+            st.push(o.num().unwrap_or(0.));
+            if st.len() > 8 {
+                break;
+            }
+        }
+        let save = self.gs.clone();
+        self.depth += 1;
+        let nc = self.nocolor;
+        let q = Mat([m.0[0], m.0[1], m.0[2], m.0[3], sx as f64 / 4., sy as f64 / 4.]);
+        let bb = d1.as_ref().map(|d| IRect::out(q.bbox([d[2], d[3], d[4], d[5]]))).filter(|r| r.w() > 0 && r.h() > 0 && r.w() < 256 && r.h() < 256);
+        self.gs.line = Stroke { width: 1., cap: 0, join: 0, miter: 10., dash: vec![], phase: 0. };
+        if let (Some(bb), None) = (bb, &self.gs.fill.pat) {
+            let bb = IRect::new(bb.x0 - 2, bb.y0 - 2, bb.x1 + 2, bb.y1 + 2);
+            self.nocolor = true;
+            let prev = std::mem::replace(&mut self.layer, Layer::new(bb, 0));
+            let cov = std::mem::replace(&mut self.cov, vec![0; bb.w() + 1]);
+            self.gs.ctm = q;
+            self.gs.clip = bb;
+            self.gs.mask = None;
+            self.gs.smask = None;
+            self.gs.fa = 1.;
+            self.gs.sa = 1.;
+            self.gs.blend = Blend::Normal;
+            self.sub(&content, r, q);
+            self.cov = cov;
+            let l = std::mem::replace(&mut self.layer, prev);
+            self.gs = save;
+            let g = Rc::new(GlyphBm { x: bb.x0, y: bb.y0, w: bb.w() as i32, h: bb.h() as i32, a: l.px.iter().map(|p| (p >> 24) as u8).collect() });
+            self.cache_glyph(k, g.clone());
+            self.blit_glyph(&g, ox, oy);
+        } else {
+            self.nocolor |= d1.is_some();
+            self.gs.ctm = m;
+            self.gs.stroke = self.gs.fill.clone();
+            self.sub(&content, r, m);
+            self.gs = save;
+        }
+        self.nocolor = nc;
+        self.depth -= 1;
+    }
+
+    // ---------- Estado ----------
+    fn set_color(&mut self, stroke: bool, cs: Rc<Cs>, c: &[f64], pat: Option<(Obj, u32)>) {
+        if self.nocolor {
+            return;
+        }
+        let rgb = match (&*cs, &pat) {
+            (Cs::Pattern(Some(b)), Some(_)) => b.rgb(c),
+            _ => cs.rgb(c),
+        };
+        let rgb = if self.night { night(rgb) } else { rgb };
+        let p = Paint { cs, rgb, pat };
+        if stroke { self.gs.stroke = p } else { self.gs.fill = p }
+    }
+    fn ext_gs(&mut self, d: &Dict) {
+        let tr = ["TR2", "TR"].iter().find_map(|k| Some(self.doc.resolve(d.get(k)?)));
+        if let Some(o) = tr {
+            let ld = |o: &Obj| crate::color::Func::load(self.doc, o).filter(|f| !matches!(f, crate::color::Func::Identity));
+            let fs: Vec<_> = match &o {
+                Obj::Arr(a) if a.len() >= 3 => a[..3].iter().map(ld).collect(),
+                Obj::Name(_) => vec![None],
+                o => vec![ld(o)],
+            };
+            self.gs.tr = fs.iter().any(|f| f.is_some()).then(|| {
+                Rc::new(std::array::from_fn(|i| {
+                    let f = &fs[i.min(fs.len() - 1)];
+                    std::array::from_fn(|v| f.as_ref().map_or(v as u8, |f| (f.eval(&[v as f64 / 255.]).first().copied().unwrap_or(0.).clamp(0., 1.) * 255. + 0.5) as u8))
+                }))
+            });
+        }
+        for (k, v) in &d.0 {
+            let v = if &**k == "Font" { v.clone() } else { self.doc.resolve(v) };
+            let n = v.num();
+            match (&**k, n) {
+                ("LW", Some(n)) => self.gs.line.width = n.abs(),
+                ("LC", Some(n)) => self.gs.line.cap = n as u8,
+                ("LJ", Some(n)) => self.gs.line.join = n as u8,
+                ("ML", Some(n)) => self.gs.line.miter = n,
+                ("CA", Some(n)) => self.gs.sa = n,
+                ("ca", Some(n)) => self.gs.fa = n,
+                ("D", _) => {
+                    if let Some(a) = v.arr().filter(|a| a.len() == 2) {
+                        let ds = self.doc.resolve(&a[0]).arr().map(|a| self.doc.num_arr(a)).unwrap_or_default();
+                        self.gs.line.dash = ds;
+                        self.gs.line.phase = self.doc.resolve(&a[1]).num().unwrap_or(0.);
+                    }
+                }
+                ("Font", _) => {
+                    if let Some(a) = self.doc.resolve(&v).arr().filter(|a| a.len() == 2).cloned() {
+                        self.gs.font = self.font(&a[0]);
+                        self.gs.size = self.doc.resolve(&a[1]).num().unwrap_or(1.);
+                    }
+                }
+                ("BM", _) => {
+                    let b = match &v {
+                        Obj::Arr(a) => a.iter().find_map(|o| self.doc.resolve(o).name().and_then(blend_of)),
+                        o => o.name().and_then(blend_of),
+                    }
+                    .unwrap_or(Blend::Normal);
+                    self.gs.blend = match (self.night, b) {
+                        (true, Blend::Multiply) => Blend::Screen,
+                        (true, Blend::Screen) => Blend::Multiply,
+                        (true, Blend::Darken) => Blend::Lighten,
+                        (true, Blend::Lighten) => Blend::Darken,
+                        (true, Blend::Burn) => Blend::Dodge,
+                        (true, Blend::Dodge) => Blend::Burn,
+                        (_, b) => b,
+                    };
+                }
+                ("SMask", _) => {
+                    if self.text.is_none() {
+                        self.gs.smask = match &v {
+                            Obj::Dict(m) => self.soft_mask(m),
+                            _ => None,
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---------- Bucle principal ----------
+    pub fn run(&mut self, b: &[u8], res: Option<&Dict>) {
+        let doc = self.doc;
+        let sub = |k: &str| res.map(|r| doc.get(r, k)).and_then(|o| o.dict().cloned()).unwrap_or_default();
+        let (xobj, fonts, gstates, spaces, pats, shades) = (sub("XObject"), sub("Font"), sub("ExtGState"), sub("ColorSpace"), sub("Pattern"), sub("Shading"));
+        let mut csmap: HashMap<Name, Option<Rc<Cs>>> = HashMap::default();
+        let mut l = Lexer::new(b, 0);
+        l.content = true;
+        let mut st: Vec<Obj> = Vec::with_capacity(16);
+        let mut path: Path = vec![];
+        let mut cur = (0., 0.);
+        let mut wclip: Option<bool> = None;
+        let (mut tm, mut tlm) = (Mat::ID, Mat::ID);
+        let mut tclip: Path = vec![];
+        let base_depth = self.stack.len();
+        let mut mc: Vec<bool> = vec![];
+        let hid0 = self.hidden;
+        let texting = self.text.is_some();
+        while let Some(o) = l.obj() {
+            let Some(op) = o.op() else {
+                if st.len() < 4096 {
+                    st.push(o);
+                }
+                continue;
+            };
+            let n = |i: usize| st.get(i).and_then(|o| o.num()).unwrap_or(0.);
+            // Algunos generadores dejan operandos de más: contar desde el final.
+            let len = st.len();
+            let e = |k: usize, i: usize| if len >= k { n(len - k + i) } else { n(i) };
+            let vis = self.hidden == 0 && !texting;
+            match op {
+                b"q" => {
+                    if self.stack.len() < 512 {
+                        self.stack.push(self.gs.clone());
+                    }
+                }
+                b"Q" => {
+                    if self.stack.len() > base_depth {
+                        self.gs = self.stack.pop().unwrap();
+                    }
+                }
+                b"cm" => self.gs.ctm = Mat([e(6, 0), e(6, 1), e(6, 2), e(6, 3), e(6, 4), e(6, 5)]).then(&self.gs.ctm),
+                b"w" => self.gs.line.width = n(0).abs(),
+                b"J" => self.gs.line.cap = n(0) as u8,
+                b"j" => self.gs.line.join = n(0) as u8,
+                b"M" => self.gs.line.miter = n(0),
+                b"d" => {
+                    self.gs.line.dash = st.first().and_then(|o| o.arr()).map(|a| a.iter().filter_map(|o| o.num()).collect()).unwrap_or_default();
+                    self.gs.line.phase = n(1);
+                }
+                b"gs" => {
+                    if let Some(d) = st.first().and_then(|o| o.name()).and_then(|k| doc.get(&gstates, k).dict().cloned()) {
+                        self.ext_gs(&d);
+                    }
+                }
+                // --- trazados ---
+                b"m" => {
+                    cur = (e(2, 0), e(2, 1));
+                    path.push(Seg::M(cur.0, cur.1));
+                }
+                b"l" => {
+                    cur = (e(2, 0), e(2, 1));
+                    path.push(if path.is_empty() { Seg::M(cur.0, cur.1) } else { Seg::L(cur.0, cur.1) });
+                }
+                b"c" => {
+                    if path.is_empty() {
+                        path.push(Seg::M(e(6, 0), e(6, 1)));
+                    }
+                    cur = (e(6, 4), e(6, 5));
+                    path.push(Seg::C(e(6, 0), e(6, 1), e(6, 2), e(6, 3), cur.0, cur.1));
+                }
+                b"v" => {
+                    path.push(Seg::C(cur.0, cur.1, e(4, 0), e(4, 1), e(4, 2), e(4, 3)));
+                    cur = (e(4, 2), e(4, 3));
+                }
+                b"y" => {
+                    cur = (e(4, 2), e(4, 3));
+                    path.push(Seg::C(e(4, 0), e(4, 1), cur.0, cur.1, cur.0, cur.1));
+                }
+                b"h" => {
+                    path.push(Seg::Z);
+                    if let Some(Seg::M(x, y)) = path.iter().rev().find(|s| matches!(s, Seg::M(..))) {
+                        cur = (*x, *y);
+                    }
+                }
+                b"re" => {
+                    let (x, y, w, h) = (e(4, 0), e(4, 1), e(4, 2), e(4, 3));
+                    path.extend([Seg::M(x, y), Seg::L(x + w, y), Seg::L(x + w, y + h), Seg::L(x, y + h), Seg::Z]);
+                    cur = (x, y);
+                }
+                b"W" => wclip = Some(false),
+                b"W*" => wclip = Some(true),
+                b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
+                    if matches!(op[0], b's' | b'b') {
+                        path.push(Seg::Z);
+                    }
+                    let m = self.gs.ctm;
+                    if vis && !path.is_empty() {
+                        if matches!(op[0], b'f' | b'F' | b'B' | b'b') {
+                            self.fill(&path, &m, op.last() == Some(&b'*'));
+                        }
+                        if matches!(op[0], b'S' | b's' | b'B' | b'b') {
+                            self.stroke(&path, &m);
+                        }
+                    }
+                    if let Some(eo) = wclip.take() {
+                        self.clip(&path, &m, eo);
+                    }
+                    path.clear();
+                }
+                // --- color ---
+                b"g" | b"G" => self.set_color(op == b"G", Rc::new(Cs::Gray), &[n(0)], None),
+                b"rg" | b"RG" => self.set_color(op == b"RG", Rc::new(Cs::Rgb), &[n(0), n(1), n(2)], None),
+                b"k" | b"K" => self.set_color(op == b"K", Rc::new(Cs::Cmyk), &[n(0), n(1), n(2), n(3)], None),
+                b"cs" | b"CS" => {
+                    if let Some(Obj::Name(k)) = st.first() {
+                        let c = csmap.entry(k.clone()).or_insert_with(|| {
+                            let v = doc.get(&spaces, k);
+                            Cs::load(doc, if v.is_null() { &st[0] } else { &v }, res)
+                        });
+                        if let Some(c) = c.clone() {
+                            let i = c.initial();
+                            self.set_color(op == b"CS", c, &i, None);
+                        }
+                    }
+                }
+                b"sc" | b"scn" | b"SC" | b"SCN" => {
+                    let s = op[0] == b'S';
+                    let cs = if s { self.gs.stroke.cs.clone() } else { self.gs.fill.cs.clone() };
+                    let c: Vec<f64> = st.iter().filter_map(|o| o.num()).collect();
+                    match st.last() {
+                        Some(Obj::Name(k)) => {
+                            let p = doc.get(&pats, k);
+                            let id = if let Some(Obj::Ref(n, _)) = pats.get(k) { *n } else { 0 };
+                            if !p.is_null() {
+                                self.set_color(s, cs, &c, Some((p, id)));
+                            }
+                        }
+                        _ => self.set_color(s, cs, &c, None),
+                    }
+                }
+                b"sh" => {
+                    if let (true, Some(k)) = (vis && !self.gs.clip.empty(), st.first().and_then(|o| o.name())) {
+                        let sh = doc.get(&shades, k);
+                        let m = self.gs.ctm;
+                        if let Some(f) = shade::shader(doc, &sh, res, &m, self.gs.clip, self.night) {
+                            self.full();
+                            let a = self.gs.fa;
+                            self.paint(false, Source::Row(&*f), a);
+                        }
+                    }
+                }
+                // --- objetos externos ---
+                b"Do" => {
+                    if let Some(x) = st.first().and_then(|o| o.name()).and_then(|k| doc.get(&xobj, k).stream().cloned()) {
+                        let ok = x.dict.get("OC").is_none_or(|o| doc.oc_visible(o));
+                        if ok && self.hidden == 0 {
+                            if doc.get(&x.dict, "Subtype").is_name("Image") {
+                                self.image(&x, res);
+                            } else {
+                                self.form(&x, res);
+                            }
+                        }
+                    }
+                }
+                b"BI" => {
+                    let mut d = vec![];
+                    loop {
+                        match l.obj() {
+                            Some(Obj::Name(k)) => match l.obj() {
+                                Some(v) => d.push((k, v)),
+                                None => break,
+                            },
+                            Some(_) | None => break,
+                        }
+                    }
+                    // Si hay clave corta y larga, en línea manda la corta.
+                    for (s, f) in [("W", "Width"), ("H", "Height"), ("BPC", "BitsPerComponent"), ("CS", "ColorSpace"), ("F", "Filter"), ("DP", "DecodeParms"), ("D", "Decode"), ("IM", "ImageMask")] {
+                        if d.iter().any(|e: &(Name, Obj)| &*e.0 == s) {
+                            d.retain(|e| &*e.0 != f);
+                        }
+                    }
+                    let d = Rc::new(Dict(d));
+                    let s = (l.p + 1).min(b.len());
+                    let end = self.inline_end(b, s, &d, res);
+                    let x = Rc::new(Stream { dict: d, data: Data::Mem(b[s..end.0].into()), id: (0, 0) });
+                    l.p = end.1;
+                    if vis {
+                        self.image(&x, res);
+                    }
+                }
+                // --- texto ---
+                b"BT" => {
+                    tm = Mat::ID;
+                    tlm = Mat::ID;
+                }
+                b"ET" => {
+                    if !tclip.is_empty() {
+                        let p = std::mem::take(&mut tclip);
+                        self.clip(&p, &Mat::ID, false);
+                    }
+                }
+                b"Tf" => {
+                    if let Some(k) = st.first().and_then(|o| o.name()) {
+                        self.gs.font = match fonts.get(k) {
+                            Some(f) => self.font(f),
+                            // Recurso inexistente: Helvetica, como hacen los demás visores.
+                            None if self.c.fonts.borrow().contains_key(&u32::MAX) => self.c.fonts.borrow().get(&u32::MAX).cloned(),
+                            None => {
+                                let nm = |s: &str| Obj::Name(s.into());
+                                let d = Dict(vec![("Subtype".into(), nm("Type1")), ("BaseFont".into(), nm("Helvetica")), ("Encoding".into(), nm("WinAnsiEncoding"))]);
+                                let f = self.font(&Obj::Dict(Rc::new(d)));
+                                self.c.fonts.borrow_mut().extend(f.clone().map(|f| (u32::MAX, f)));
+                                f
+                            }
+                        };
+                    }
+                    self.gs.size = n(1);
+                }
+                b"Tc" => self.gs.tc = n(0),
+                b"Tw" => self.gs.tw = n(0),
+                b"Tz" => self.gs.tz = n(0) / 100.,
+                b"TL" => self.gs.tl = n(0),
+                b"Ts" => self.gs.rise = n(0),
+                b"Tr" => self.gs.mode = n(0) as i64,
+                b"Td" | b"TD" => {
+                    if op == b"TD" {
+                        self.gs.tl = -n(1);
+                    }
+                    tlm = Mat([1., 0., 0., 1., n(0), n(1)]).then(&tlm);
+                    tm = tlm;
+                }
+                b"Tm" => {
+                    tlm = Mat([e(6, 0), e(6, 1), e(6, 2), e(6, 3), e(6, 4), e(6, 5)]);
+                    tm = tlm;
+                }
+                b"T*" | b"'" | b"\"" => {
+                    if op == b"\"" {
+                        self.gs.tw = n(0);
+                        self.gs.tc = n(1);
+                    }
+                    tlm = Mat([1., 0., 0., 1., 0., -self.gs.tl]).then(&tlm);
+                    tm = tlm;
+                    if let Some(s) = st.last().and_then(|o| o.str()) {
+                        self.show(s, &mut tm, &mut tclip, res);
+                    }
+                }
+                b"Tj" => {
+                    if let Some(s) = st.last().and_then(|o| o.str()) {
+                        self.show(s, &mut tm, &mut tclip, res);
+                    }
+                }
+                b"TJ" => {
+                    if let Some(a) = st.last().and_then(|o| o.arr()) {
+                        let vert = self.gs.font.as_ref().is_some_and(|f| f.vertical);
+                        for x in a.iter() {
+                            if let Some(s) = x.str() {
+                                self.show(s, &mut tm, &mut tclip, res);
+                            } else if let Some(k) = x.num() {
+                                let d = -k / 1000. * self.gs.size;
+                                tm = if vert { Mat([1., 0., 0., 1., 0., d]) } else { Mat([1., 0., 0., 1., d * self.gs.tz, 0.]) }.then(&tm);
+                            }
+                        }
+                    }
+                }
+                // --- contenido marcado ---
+                b"BDC" | b"BMC" => {
+                    let mut h = false;
+                    if st.first().is_some_and(|o| o.is_name("OC")) {
+                        if let Some(k) = st.get(1).and_then(|o| o.name()) {
+                            let pr = sub("Properties");
+                            h = pr.get(k).is_some_and(|o| !doc.oc_visible(o));
+                        }
+                    }
+                    self.hidden += h as u32;
+                    mc.push(h);
+                }
+                b"EMC" => {
+                    if mc.pop() == Some(true) {
+                        self.hidden -= 1;
+                    }
+                }
+                _ => {}
+            }
+            st.clear();
+        }
+        self.hidden = hid0;
+        if self.stack.len() > base_depth {
+            self.gs = self.stack[base_depth].clone();
+            self.stack.truncate(base_depth);
+        }
+    }
+    /// Fin de una imagen en línea: (fin de datos, posición tras EI).
+    fn inline_end(&self, b: &[u8], s: usize, d: &Dict, res: Option<&Dict>) -> (usize, usize) {
+        let mut from = s;
+        if self.doc.get2(d, "Filter", "F").is_null() {
+            let g = |a: &str, c: &str| self.doc.get2(d, a, c).int().unwrap_or(0).max(0) as usize;
+            let mask = matches!(self.doc.get2(d, "ImageMask", "IM"), Obj::Bool(true));
+            let nc = if mask { 1 } else { Cs::load(self.doc, &self.doc.get2(d, "ColorSpace", "CS"), res).map_or(1, |c| c.n()) };
+            let bpc = if mask { 1 } else { g("BitsPerComponent", "BPC").max(1) };
+            from = (s + (g("Width", "W") * nc * bpc).div_ceil(8) * g("Height", "H")).min(b.len());
+        }
+        let mut i = from;
+        while i + 1 < b.len() {
+            if b[i] == b'E' && b[i + 1] == b'I' && (i == s || is_ws(b[i - 1]) || i == from) && b.get(i + 2).is_none_or(|c| is_ws(*c)) {
+                // Lo que sigue debe parecer contenido, no datos binarios.
+                let t = &b[i + 2..(i + 14).min(b.len())];
+                if t.iter().all(|c| (32..127).contains(c) || is_ws(*c) && *c != 0) {
+                    let e = if i > s && is_ws(b[i - 1]) && i - 1 >= from { i - 1 } else { i };
+                    return (e, i + 2);
+                }
+            }
+            i += 1;
+        }
+        (b.len(), b.len())
+    }
+}

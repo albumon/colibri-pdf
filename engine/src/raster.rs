@@ -1,0 +1,604 @@
+//! Rasterizador de cobertura exacta con celdas dispersas.
+//!
+//! Cada arista acumula cobertura con signo en `acc`; un mapa de bits por fila marca
+//! las celdas tocadas, de modo que al barrer sólo se visitan los bordes y los tramos
+//! interiores se rellenan de golpe.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat(pub [f64; 6]);
+impl Mat {
+    pub const ID: Mat = Mat([1., 0., 0., 1., 0., 0.]);
+    /// Aplica primero `self` y después `o`.
+    pub fn then(&self, o: &Mat) -> Mat {
+        let (a, b) = (&self.0, &o.0);
+        Mat([
+            a[0] * b[0] + a[1] * b[2],
+            a[0] * b[1] + a[1] * b[3],
+            a[2] * b[0] + a[3] * b[2],
+            a[2] * b[1] + a[3] * b[3],
+            a[4] * b[0] + a[5] * b[2] + b[4],
+            a[4] * b[1] + a[5] * b[3] + b[5],
+        ])
+    }
+    #[inline]
+    pub fn pt(&self, x: f64, y: f64) -> (f64, f64) {
+        let m = &self.0;
+        (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+    }
+    pub fn det(&self) -> f64 {
+        self.0[0] * self.0[3] - self.0[1] * self.0[2]
+    }
+    pub fn inv(&self) -> Option<Mat> {
+        let d = self.det();
+        if d.abs() < 1e-14 || !d.is_finite() {
+            return None;
+        }
+        let m = &self.0;
+        Some(Mat([
+            m[3] / d,
+            -m[1] / d,
+            -m[2] / d,
+            m[0] / d,
+            (m[2] * m[5] - m[3] * m[4]) / d,
+            (m[1] * m[4] - m[0] * m[5]) / d,
+        ]))
+    }
+    pub fn scale(&self) -> f64 {
+        self.det().abs().sqrt()
+    }
+    pub fn bbox(&self, r: [f64; 4]) -> [f64; 4] {
+        let p = [self.pt(r[0], r[1]), self.pt(r[2], r[1]), self.pt(r[2], r[3]), self.pt(r[0], r[3])];
+        let mut o = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for (x, y) in p {
+            o = [o[0].min(x), o[1].min(y), o[2].max(x), o[3].max(y)];
+        }
+        o
+    }
+    pub fn from(v: &[f64]) -> Mat {
+        if v.len() < 6 { Mat::ID } else { Mat([v[0], v[1], v[2], v[3], v[4], v[5]]) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seg {
+    M(f64, f64),
+    L(f64, f64),
+    C(f64, f64, f64, f64, f64, f64),
+    Z,
+}
+pub type Path = Vec<Seg>;
+
+/// Rectángulo entero semiabierto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+impl IRect {
+    pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        IRect { x0, y0, x1: x1.max(x0), y1: y1.max(y0) }
+    }
+    pub fn and(&self, o: &IRect) -> IRect {
+        IRect::new(self.x0.max(o.x0), self.y0.max(o.y0), self.x1.min(o.x1), self.y1.min(o.y1))
+    }
+    pub fn empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    pub fn w(&self) -> usize {
+        (self.x1 - self.x0) as usize
+    }
+    pub fn h(&self) -> usize {
+        (self.y1 - self.y0) as usize
+    }
+    pub fn out(r: [f64; 4]) -> IRect {
+        let c = |v: f64| v.clamp(-1e8, 1e8);
+        IRect::new(c(r[0]).floor() as i32, c(r[1]).floor() as i32, c(r[2]).ceil() as i32, c(r[3]).ceil() as i32)
+    }
+}
+
+/// Recibe la cobertura: tramos constantes, y un aviso al acabar cada fila.
+pub trait Sink {
+    fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8);
+    fn row(&mut self, _y: i32, _x0: i32, _x1: i32) {}
+}
+
+pub struct Raster {
+    acc: Vec<f32>,
+    bits: Vec<u64>,
+    wpr: usize,
+    r: IRect,
+    ymin: i32,
+    ymax: i32,
+    pub any: bool,
+}
+
+const TOL: f64 = 0.1;
+
+impl Raster {
+    pub fn new() -> Self {
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false }
+    }
+    /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
+    pub fn begin(&mut self, r: IRect) {
+        self.r = r;
+        let st = r.w() + 2;
+        self.wpr = st.div_ceil(64);
+        if self.acc.len() < st * r.h() {
+            self.acc.resize(st * r.h(), 0.);
+        }
+        if self.bits.len() < self.wpr * r.h() {
+            self.bits.resize(self.wpr * r.h(), 0);
+        }
+        self.ymin = i32::MAX;
+        self.ymax = i32::MIN;
+        self.any = false;
+    }
+    #[inline(always)]
+    fn add(&mut self, row: usize, x: usize, v: f32) {
+        let st = self.r.w() + 2;
+        self.acc[row * st + x] += v;
+        self.bits[row * self.wpr + (x >> 6)] |= 1 << (x & 63);
+    }
+    pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let (ox, oy) = (self.r.x0 as f64, self.r.y0 as f64);
+        let (mut x0, mut y0, mut x1, mut y1) = (x0 - ox, y0 - oy, x1 - ox, y1 - oy);
+        if y0 == y1 || !(x0 + x1 + y0 + y1).is_finite() {
+            return;
+        }
+        let mut dir = 1f32;
+        if y0 > y1 {
+            std::mem::swap(&mut x0, &mut x1);
+            std::mem::swap(&mut y0, &mut y1);
+            dir = -1.;
+        }
+        let h = self.r.h() as f64;
+        let w = self.r.w() as f64;
+        if y1 <= 0. || y0 >= h {
+            return;
+        }
+        let dxdy = (x1 - x0) / (y1 - y0);
+        if y0 < 0. {
+            x0 -= y0 * dxdy;
+            y0 = 0.;
+        }
+        if y1 > h {
+            y1 = h;
+        }
+        self.any = true;
+        let ys = y0 as i32;
+        let ye = (y1.ceil() as i32).min(self.r.h() as i32);
+        self.ymin = self.ymin.min(ys);
+        self.ymax = self.ymax.max(ye);
+        let mut x = x0;
+        for y in ys..ye {
+            let ya = y0.max(y as f64);
+            let yb = y1.min((y + 1) as f64);
+            let dy = yb - ya;
+            let xn = x + dxdy * dy;
+            let d = dir * dy as f32;
+            let (a, b) = if x < xn { (x, xn) } else { (xn, x) };
+            x = xn;
+            let row = y as usize;
+            if a >= w {
+                continue; // a la derecha del recorte no afecta
+            }
+            let (a, b) = (a.max(0.), b.clamp(0., w));
+            let ai = a as usize;
+            let bi = b.ceil() as usize;
+            if bi <= ai + 1 {
+                let xm = (0.5 * (a + b) - ai as f64) as f32;
+                self.add(row, ai, d - d * xm);
+                self.add(row, ai + 1, d * xm);
+            } else {
+                let s = 1. / (b - a) as f32;
+                let x0f = (a - ai as f64) as f32;
+                let a0 = 0.5 * s * (1. - x0f) * (1. - x0f);
+                let x1f = (b - bi as f64 + 1.) as f32;
+                let am = 0.5 * s * x1f * x1f;
+                self.add(row, ai, d * a0);
+                if bi == ai + 2 {
+                    self.add(row, ai + 1, d * (1. - a0 - am));
+                } else {
+                    let a1 = s * (1.5 - x0f);
+                    self.add(row, ai + 1, d * (a1 - a0));
+                    for xi in ai + 2..bi - 1 {
+                        self.add(row, xi, d * s);
+                    }
+                    let a2 = a1 + (bi - ai - 3) as f32 * s;
+                    self.add(row, bi - 1, d * (1. - a2 - am));
+                }
+                self.add(row, bi, d * am);
+            }
+        }
+    }
+    pub fn path(&mut self, p: &[Seg], m: &Mat) {
+        let (mut s, mut c) = ((0., 0.), (0., 0.));
+        for g in p {
+            match *g {
+                Seg::M(x, y) => {
+                    self.line(c.0, c.1, s.0, s.1);
+                    s = m.pt(x, y);
+                    c = s;
+                }
+                Seg::L(x, y) => {
+                    let q = m.pt(x, y);
+                    self.line(c.0, c.1, q.0, q.1);
+                    c = q;
+                }
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    let (a, b, d) = (m.pt(x1, y1), m.pt(x2, y2), m.pt(x3, y3));
+                    // Fuera de la banda vertical basta la cuerda.
+                    let (lo, hi) = (c.1.min(a.1).min(b.1).min(d.1), c.1.max(a.1).max(b.1).max(d.1));
+                    if hi <= self.r.y0 as f64 || lo >= self.r.y1 as f64 {
+                        c = d;
+                        continue;
+                    }
+                    let mut q = c;
+                    flatten(c, a, b, d, TOL, |x, y| {
+                        self.line(q.0, q.1, x, y);
+                        q = (x, y);
+                    });
+                    c = d;
+                }
+                Seg::Z => {
+                    self.line(c.0, c.1, s.0, s.1);
+                    c = s;
+                }
+            }
+        }
+        self.line(c.0, c.1, s.0, s.1);
+    }
+    fn poly(&mut self, p: &[(f64, f64)]) {
+        // Orientación uniforme: las piezas se suman y nunca se cancelan.
+        let mut a = 0.;
+        for i in 0..p.len() {
+            let (q, r) = (p[i], p[(i + 1) % p.len()]);
+            a += q.0 * r.1 - q.1 * r.0;
+        }
+        for i in 0..p.len() {
+            let (q, r) = (p[i], p[(i + 1) % p.len()]);
+            if a > 0. {
+                self.line(q.0, q.1, r.0, r.1)
+            } else {
+                self.line(r.0, r.1, q.0, q.1)
+            }
+        }
+    }
+
+    /// Vuelca la cobertura acumulada en `sink` y deja los búferes a cero.
+    pub fn sweep(&mut self, evenodd: bool, sink: &mut impl Sink) {
+        if !self.any {
+            return;
+        }
+        let w = self.r.w();
+        let st = w + 2;
+        let conv = |v: f32| -> u8 {
+            let v = v.abs();
+            let v = if evenodd {
+                let t = v % 2.;
+                if t > 1. { 2. - t } else { t }
+            } else {
+                v.min(1.)
+            };
+            (v * 255. + 0.5) as u8
+        };
+        for y in self.ymin..self.ymax {
+            let row = y as usize;
+            let acc = &mut self.acc[row * st..(row + 1) * st];
+            let bits = &mut self.bits[row * self.wpr..(row + 1) * self.wpr];
+            let (mut v, mut x, mut a) = (0f32, 0usize, 0u8);
+            let (mut lo, mut hi) = (i32::MAX, 0);
+            let yy = self.r.y0 + y;
+            for (wi, wd) in bits.iter_mut().enumerate() {
+                let mut b = *wd;
+                *wd = 0;
+                while b != 0 {
+                    let i = wi * 64 + b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    let i2 = i.min(w);
+                    if i2 > x && a > 0 {
+                        lo = lo.min(x as i32);
+                        hi = i2 as i32;
+                        sink.span(yy, self.r.x0 + x as i32, self.r.x0 + i2 as i32, a);
+                    }
+                    v += acc[i];
+                    acc[i] = 0.;
+                    x = i;
+                    a = conv(v);
+                }
+            }
+            if a > 0 && x < w {
+                lo = lo.min(x as i32);
+                hi = w as i32;
+                sink.span(yy, self.r.x0 + x as i32, self.r.x1, a);
+            }
+            if hi > lo {
+                sink.row(yy, self.r.x0 + lo, self.r.x0 + hi);
+            }
+        }
+        self.any = false;
+    }
+}
+
+/// Aplana una cúbica con un número de tramos según su curvatura.
+pub fn flatten(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), tol: f64, mut f: impl FnMut(f64, f64)) {
+    let d1 = ((p0.0 - 2. * p1.0 + p2.0).powi(2) + (p0.1 - 2. * p1.1 + p2.1).powi(2)).sqrt();
+    let d2 = ((p1.0 - 2. * p2.0 + p3.0).powi(2) + (p1.1 - 2. * p2.1 + p3.1).powi(2)).sqrt();
+    let n = ((0.75 * d1.max(d2) / tol).sqrt().ceil()).clamp(1., 200.) as u32;
+    for i in 1..n {
+        let t = i as f64 / n as f64;
+        let u = 1. - t;
+        let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+        f(a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1);
+    }
+    f(p3.0, p3.1);
+}
+
+#[derive(Clone, Debug)]
+pub struct Stroke {
+    pub width: f64,
+    pub cap: u8,
+    pub join: u8,
+    pub miter: f64,
+    pub dash: Vec<f64>,
+    pub phase: f64,
+}
+
+/// Convierte el trazo en piezas convexas y las acumula en el rasterizador.
+pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) {
+    let sc = m.scale().max(1e-9);
+    {
+        // Escala muy desigual y línea fina: trazar en píxeles con grosor uniforme.
+        let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
+        if st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12 {
+            let q: Path = p
+                .iter()
+                .map(|s| match *s {
+                    Seg::M(x, y) => { let p = m.pt(x, y); Seg::M(p.0, p.1) }
+                    Seg::L(x, y) => { let p = m.pt(x, y); Seg::L(p.0, p.1) }
+                    Seg::C(a, b, c, d, e, f) => { let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f)); Seg::C(p.0, p.1, q.0, q.1, r.0, r.1) }
+                    Seg::Z => Seg::Z,
+                })
+                .collect();
+            let mut st = st.clone();
+            st.width = (st.width * sc).max(1.);
+            st.dash.iter_mut().for_each(|d| *d *= sc);
+            st.phase *= sc;
+            return stroke(rs, &q, &Mat::ID, &st);
+        }
+    }
+    let mut hw = st.width / 2.;
+    // Grosor mínimo de un píxel en cada eje principal.
+    let (sx, sy) = ((m.0[0].hypot(m.0[1])).max(1e-9), (m.0[2].hypot(m.0[3])).max(1e-9));
+    let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
+    hw = hw.max(0.5 / smin);
+    let tol = TOL / sx.max(sy);
+    // 1. Aplanar en espacio de usuario.
+    let mut subs: Vec<(Vec<(f64, f64)>, bool)> = vec![];
+    let mut cur: Vec<(f64, f64)> = vec![];
+    let mut start = (0., 0.);
+    for g in p {
+        match *g {
+            Seg::M(x, y) => {
+                if cur.len() > 1 {
+                    subs.push((std::mem::take(&mut cur), false));
+                }
+                cur.clear();
+                start = (x, y);
+                cur.push(start);
+            }
+            Seg::L(x, y) => {
+                if cur.is_empty() {
+                    cur.push(start);
+                }
+                cur.push((x, y));
+            }
+            Seg::C(a, b, c, d, e, f) => {
+                if cur.is_empty() {
+                    cur.push(start);
+                }
+                let q = *cur.last().unwrap();
+                flatten(q, (a, b), (c, d), (e, f), tol, |x, y| cur.push((x, y)));
+            }
+            Seg::Z => {
+                if !cur.is_empty() {
+                    subs.push((std::mem::take(&mut cur), true));
+                }
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() > 1 {
+        subs.push((cur, false));
+    }
+    let dsum: f64 = st.dash.iter().sum();
+    let dashed = !st.dash.is_empty() && dsum * sc > 0.05 && st.dash.iter().all(|d| *d >= 0.);
+    // Límites visibles en espacio de usuario para descartar guiones lejanos.
+    let vis = m.inv().map(|i| {
+        let r = rs.r;
+        let b = i.bbox([r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64]);
+        let e = hw * st.miter.max(2.);
+        [b[0] - e, b[1] - e, b[2] + e, b[3] + e]
+    });
+    for (mut pts, closed) in subs {
+        if closed && pts.len() > 1 && pts[0] != pts[pts.len() - 1] {
+            let f = pts[0];
+            pts.push(f);
+        }
+        let single = pts.len() == 1 || pts.iter().all(|q| *q == pts[0]);
+        pts.dedup();
+        if single {
+            // Subtrazo degenerado: sólo se ve con remates redondos o cuadrados.
+            if st.cap == 1 {
+                rs.poly(&circle(pts[0], hw, m, tol));
+            } else if st.cap == 2 {
+                let (x, y) = pts[0];
+                rs.poly(&[(x - hw, y - hw), (x + hw, y - hw), (x + hw, y + hw), (x - hw, y + hw)].map(|q| m.pt(q.0, q.1)));
+            }
+            continue;
+        }
+        if !dashed {
+            outline(rs, &pts, closed, m, st, hw, tol, &vis);
+            continue;
+        }
+        let nd = st.dash.len();
+        let mut ph = st.phase.rem_euclid(dsum * if nd % 2 == 1 { 2. } else { 1. });
+        let (mut i, mut on) = (0, true);
+        while ph >= st.dash[i % nd] {
+            ph -= st.dash[i % nd];
+            i += 1;
+            on = !on;
+            if i > 10_000 {
+                break;
+            }
+        }
+        let mut left = st.dash[i % nd] - ph;
+        let mut seg = if on { vec![pts[0]] } else { vec![] };
+        for k in 1..pts.len() {
+            let (a, b) = (pts[k - 1], pts[k]);
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            let mut pos = 0.;
+            if let Some(v) = &vis {
+                // Segmento por completo fuera: avanzar la fase sin generar guiones.
+                if a.0.max(b.0) < v[0] || a.0.min(b.0) > v[2] || a.1.max(b.1) < v[1] || a.1.min(b.1) > v[3] {
+                    let tot = dsum * if nd % 2 == 1 { 2. } else { 1. };
+                    pos = ((len / tot).floor() - 1.).max(0.) * tot;
+                    if pos > 0. {
+                        seg.clear();
+                    }
+                }
+            }
+            while len - pos > left {
+                pos += left;
+                let q = (a.0 + (b.0 - a.0) * pos / len, a.1 + (b.1 - a.1) * pos / len);
+                if on {
+                    seg.push(q);
+                    if seg.len() > 1 {
+                        outline(rs, &seg, false, m, st, hw, tol, &vis);
+                    }
+                    seg.clear();
+                } else {
+                    seg = vec![q];
+                }
+                on = !on;
+                i += 1;
+                left = st.dash[i % nd];
+                if left == 0. && on {
+                    // Punto: guion de longitud cero con remate.
+                    let e = 1e-6 * hw;
+                    let d = ((b.0 - a.0) / len * e, (b.1 - a.1) / len * e);
+                    seg.push((q.0 + d.0, q.1 + d.1));
+                }
+            }
+            left -= len - pos;
+            if on {
+                seg.push(b);
+            }
+        }
+        if on && seg.len() > 1 {
+            outline(rs, &seg, false, m, st, hw, tol, &vis);
+        }
+    }
+}
+
+fn circle(c: (f64, f64), r: f64, m: &Mat, tol: f64) -> Vec<(f64, f64)> {
+    let n = (std::f64::consts::PI / (1. - (tol / r).min(0.9)).acos()).ceil().clamp(6., 200.) as usize;
+    (0..n)
+        .map(|i| {
+            let (s, k) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
+            m.pt(c.0 + r * k, c.1 + r * s)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke, hw: f64, tol: f64, vis: &Option<[f64; 4]>) {
+    let n = p.len() - 1;
+    let dir = |i: usize| {
+        let (a, b) = (p[i], p[i + 1]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        if l == 0. { (1., 0.) } else { ((b.0 - a.0) / l, (b.1 - a.1) / l) }
+    };
+    let out = |a: (f64, f64), b: (f64, f64)| {
+        vis.is_some_and(|v| a.0.max(b.0) < v[0] || a.0.min(b.0) > v[2] || a.1.max(b.1) < v[1] || a.1.min(b.1) > v[3])
+    };
+    for i in 0..n {
+        let (mut a, mut b) = (p[i], p[i + 1]);
+        let d = dir(i);
+        if !out(a, b) {
+            if !closed && st.cap == 2 {
+                if i == 0 {
+                    a = (a.0 - d.0 * hw, a.1 - d.1 * hw);
+                }
+                if i == n - 1 {
+                    b = (b.0 + d.0 * hw, b.1 + d.1 * hw);
+                }
+            }
+            let o = (-d.1 * hw, d.0 * hw);
+            rs.poly(&[(a.0 + o.0, a.1 + o.1), (b.0 + o.0, b.1 + o.1), (b.0 - o.0, b.1 - o.1), (a.0 - o.0, a.1 - o.1)].map(|q| m.pt(q.0, q.1)));
+        }
+        // Unión con el tramo siguiente.
+        let j = if i + 1 < n { i + 1 } else if closed { 0 } else { break };
+        let c = p[i + 1];
+        if out(c, c) {
+            continue;
+        }
+        let e = dir(j);
+        let cr = d.0 * e.1 - d.1 * e.0;
+        let dt = d.0 * e.0 + d.1 * e.1;
+        if cr.abs() < 1e-6 && dt > 0. {
+            continue;
+        }
+        let s = if cr > 0. { -hw } else { hw };
+        let a = (c.0 - d.1 * s, c.1 + d.0 * s);
+        let b = (c.0 - e.1 * s, c.1 + e.0 * s);
+        if st.join == 1 && (dt < 0.95 || hw > tol * 40.) {
+            let a0 = (a.1 - c.1).atan2(a.0 - c.0);
+            let mut da = (b.1 - c.1).atan2(b.0 - c.0) - a0;
+            if da > std::f64::consts::PI {
+                da -= std::f64::consts::TAU;
+            } else if da < -std::f64::consts::PI {
+                da += std::f64::consts::TAU;
+            }
+            let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().max(1.) as usize;
+            let mut v = vec![m.pt(c.0, c.1)];
+            for q in 0..=k {
+                let (s, co) = (a0 + da * q as f64 / k as f64).sin_cos();
+                v.push(m.pt(c.0 + hw * co, c.1 + hw * s));
+            }
+            rs.poly(&v);
+            continue;
+        }
+        // 1/sen(θ/2) con θ el ángulo interior.
+        let half = ((1. + dt) / 2.).max(0.).sqrt();
+        if st.join == 0 && half > 1e-6 && 1. / half <= st.miter {
+            let l = hw / half;
+            let bi = ((a.0 + b.0) / 2. - c.0, (a.1 + b.1) / 2. - c.1);
+            let bl = bi.0.hypot(bi.1);
+            if bl > 1e-12 {
+                let t = (c.0 + bi.0 / bl * l, c.1 + bi.1 / bl * l);
+                rs.poly(&[c, a, t, b].map(|q| m.pt(q.0, q.1)));
+                continue;
+            }
+        }
+        rs.poly(&[c, a, b].map(|q| m.pt(q.0, q.1)));
+    }
+    if !closed && st.cap == 1 {
+        for (c, d) in [(p[0], dir(0)), (p[n], dir(n - 1))].iter().enumerate().map(|(i, (c, d))| (*c, if i == 0 { (-d.0, -d.1) } else { *d })) {
+            if out(c, c) {
+                continue;
+            }
+            let a0 = d.1.atan2(d.0) - std::f64::consts::FRAC_PI_2;
+            let k = (std::f64::consts::PI / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().clamp(3., 100.) as usize;
+            let v: Vec<_> = (0..=k)
+                .map(|q| {
+                    let (s, co) = (a0 + std::f64::consts::PI * q as f64 / k as f64).sin_cos();
+                    m.pt(c.0 + hw * co, c.1 + hw * s)
+                })
+                .collect();
+            rs.poly(&v);
+        }
+    }
+}

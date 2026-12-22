@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Colibrí, lector de PDF</title>
+<meta name="claude:search" content="Lector de PDF que funciona entero en el navegador, con un motor propio en WebAssembly. Se abre o se arrastra un archivo y se puede leer, buscar en todo el documento, ampliar, copiar texto, seguir enlaces, usar modo noche o una vista de lectura. Escritorio verde azulado con hojas blancas y acento rubí. También: visor de PDF, PDF reader, PDF viewer sin conexión.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Incluye Instrument Sans (SIL OFL 1.1, The Instrument Sans Project Authors), las tipografías de sustitución
+de Foxit que distribuye PDFium (BSD de 3 cláusulas, Copyright 2014 The PDFium Authors) y la aproximación
+CMYK→RGB de pdf.js (Apache 2.0, Mozilla Foundation). Textos completos en el repositorio del proyecto. -->
+<style>
+/*ESTILO*/
+</style>
+</head>
+<body>
+<header>
+  <div class="grupo izq">
+    <button type="button" id="b-lado" class="i" aria-pressed="false" aria-label="Índice y miniaturas" title="Índice y miniaturas (T)"><svg><use href="#i-lado"/></svg></button>
+    <label class="abrir" title="Abrir un PDF (O)"><input type="file" id="archivo" accept="application/pdf,.pdf"><svg aria-hidden="true"><use href="#i-abrir"/></svg><span>Abrir</span></label>
+    <h1 id="titulo">Colibrí</h1>
+  </div>
+  <form class="grupo pag" id="f-pag">
+    <button type="button" id="b-ant" class="i ancho" aria-label="Página anterior" title="Página anterior"><svg><use href="#i-sube"/></svg></button>
+    <input id="pagina" inputmode="numeric" autocomplete="off" aria-label="Página" value="1"><span id="total">/ 1</span>
+    <button type="button" id="b-sig" class="i ancho" aria-label="Página siguiente" title="Página siguiente"><svg><use href="#i-baja"/></svg></button>
+  </form>
+  <div class="grupo barra" role="toolbar" focusgroup="toolbar wrap" aria-label="Vista" aria-controls="vista">
+    <button type="button" id="b-menos" class="i ancho" aria-label="Reducir" title="Reducir (−)"><svg><use href="#i-menos"/></svg></button>
+    <button type="button" id="b-zoom" class="ancho" aria-haspopup="menu" popovertarget="m-zoom" title="Ajustar el tamaño">100 %</button>
+    <button type="button" id="b-mas" class="i ancho" aria-label="Ampliar" title="Ampliar (+)"><svg><use href="#i-mas"/></svg></button>
+    <button type="button" id="b-busca" class="i" aria-label="Buscar" title="Buscar (Ctrl F)" aria-expanded="false"><svg><use href="#i-busca"/></svg></button>
+    <button type="button" id="b-lectura" class="i ancho" aria-pressed="false" aria-label="Vista de lectura" title="Vista de lectura (L)"><svg><use href="#i-lectura"/></svg></button>
+    <button type="button" id="b-noche" class="i ancho" aria-pressed="false" aria-label="Modo noche" title="Modo noche (N)"><svg><use href="#i-noche"/></svg></button>
+    <button type="button" id="b-menu" class="i" aria-label="Más opciones" aria-haspopup="menu" popovertarget="m-mas" title="Más opciones"><svg><use href="#i-puntos"/></svg></button>
+  </div>
+</header>
+
+<search id="buscador" hidden>
+  <form id="f-busca">
+    <input type="search" id="q" placeholder="Buscar en el documento" autocomplete="off" aria-label="Buscar en el documento">
+    <span id="cuenta" role="status"></span>
+    <button type="button" id="b-qant" class="i" aria-label="Resultado anterior" title="Resultado anterior (Mayús Intro)"><svg><use href="#i-sube"/></svg></button>
+    <button type="submit" class="i" aria-label="Resultado siguiente" title="Resultado siguiente (Intro)"><svg><use href="#i-baja"/></svg></button>
+    <button type="button" id="b-qfin" class="i" aria-label="Cerrar la búsqueda" title="Cerrar (Esc)"><svg><use href="#i-cierra"/></svg></button>
+  </form>
+</search>
+
+<main>
+  <aside id="lado" hidden aria-label="Navegación">
+    <div class="pestanas" role="tablist">
+      <button type="button" role="tab" id="t-indice" aria-controls="p-indice" aria-selected="false">Índice</button>
+      <button type="button" role="tab" id="t-minis" aria-controls="p-minis" aria-selected="true">Páginas</button>
+      <button type="button" role="tab" id="t-hits" aria-controls="p-hits" aria-selected="false" hidden>Resultados</button>
+    </div>
+    <div class="panel" role="tabpanel" id="p-indice" aria-labelledby="t-indice" hidden></div>
+    <div class="panel" role="tabpanel" id="p-minis" aria-labelledby="t-minis"><div id="minis"></div></div>
+    <div class="panel" role="tabpanel" id="p-hits" aria-labelledby="t-hits" hidden></div>
+  </aside>
+  <div id="vista" tabindex="0" aria-label="Documento"><div id="hoja"></div></div>
+  <article id="lectura" tabindex="0" hidden aria-label="Vista de lectura"></article>
+  <button type="button" id="ritmo" title="Qué está haciendo el motor"></button>
+  <div id="aviso" role="status" hidden></div>
+</main>
+<div id="soltar" hidden><p>Suelta el PDF para abrirlo</p></div>
+
+<div id="m-zoom" class="menu" popover role="menu" aria-label="Tamaño">
+  <button type="button" role="menuitem" data-z="auto">Automático</button>
+  <button type="button" role="menuitem" data-z="ancho">Ajustar al ancho</button>
+  <button type="button" role="menuitem" data-z="pagina">Página entera</button>
+  <hr>
+  <button type="button" role="menuitem" data-z="0.5">50 %</button>
+  <button type="button" role="menuitem" data-z="1">100 %</button>
+  <button type="button" role="menuitem" data-z="2">200 %</button>
+  <button type="button" role="menuitem" data-z="8">800 %</button>
+  <button type="button" role="menuitem" data-z="64">6400 %</button>
+</div>
+<div id="m-mas" class="menu" popover role="menu" aria-label="Más opciones">
+  <button type="button" role="menuitem" class="estrecho" data-a="ancho">Ajustar al ancho</button>
+  <button type="button" role="menuitem" class="estrecho" data-a="lectura">Vista de lectura</button>
+  <button type="button" role="menuitem" class="estrecho" data-a="noche">Modo noche</button>
+  <button type="button" role="menuitem" data-a="girar">Girar a la derecha <kbd>R</kbd></button>
+  <button type="button" role="menuitem" data-a="dobles">Una o dos páginas <kbd>D</kbd></button>
+  <button type="button" role="menuitem" data-a="completa">Pantalla completa <kbd>F</kbd></button>
+  <button type="button" role="menuitem" data-a="copiar">Copiar el texto de la página</button>
+  <hr>
+  <button type="button" role="menuitem" data-a="datos">Datos del documento</button>
+  <button type="button" role="menuitem" data-a="ritmo">El motor, por dentro</button>
+  <button type="button" role="menuitem" data-a="teclas">Atajos de teclado <kbd>?</kbd></button>
+  <hr>
+  <button type="button" role="menuitem" data-a="demo">Volver a la presentación</button>
+  <button type="button" role="menuitem" data-a="diezmil">Prueba: 10 000 páginas</button>
+</div>
+
+<dialog id="d-clave" aria-labelledby="h-clave">
+  <form method="dialog" id="f-clave">
+    <h1 id="h-clave">El documento pide contraseña</h1>
+    <p id="clave-mal" hidden>Esa contraseña no abre el documento.</p>
+    <label>Contraseña<input type="password" id="clave" autocomplete="off" autofocus></label>
+    <div class="fila"><button value="no" formnovalidate>Cancelar</button><button value="si" class="fuerte">Abrir</button></div>
+  </form>
+</dialog>
+<dialog id="d-datos" closedby="any" aria-labelledby="h-datos"><h1 id="h-datos">Datos del documento</h1><dl id="datos"></dl><form method="dialog" class="fila"><button class="fuerte" autofocus>Cerrar</button></form></dialog>
+<dialog id="d-teclas" closedby="any" aria-labelledby="h-teclas"><h1 id="h-teclas">Atajos de teclado</h1><dl id="teclas"></dl><form method="dialog" class="fila"><button class="fuerte" autofocus>Cerrar</button></form></dialog>
+<dialog id="d-ritmo" closedby="any" aria-labelledby="h-ritmo"><h1 id="h-ritmo">El motor, por dentro</h1><dl id="cifras"></dl><form method="dialog" class="fila"><button class="fuerte" autofocus>Cerrar</button></form></dialog>
+
+<svg hidden>
+  <symbol id="i-lado" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9.5 4.5v15M5.5 8.5h1.5M5.5 11.5h1.5"/></symbol>
+  <symbol id="i-abrir" viewBox="0 0 24 24"><path d="M3 18.5v-13h6l2 2.5h8v3M3 18.5l3-7.5h15.5l-3 7.5z"/></symbol>
+  <symbol id="i-sube" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6"/></symbol>
+  <symbol id="i-baja" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol>
+  <symbol id="i-menos" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+  <symbol id="i-mas" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></symbol>
+  <symbol id="i-busca" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5"/></symbol>
+  <symbol id="i-lectura" viewBox="0 0 24 24"><path d="M12 6.5C10 5 6.5 4.5 3 5v13c3.500-.5 7 0 9 1.500 2-1.500 5.500-2 9-1.500V5c-3.500-.5-7 0-9 1.500zM12 6.500v13"/></symbol>
+  <symbol id="i-noche" viewBox="0 0 24 24"><path d="M20 14.500A8.500 8.500 0 0 1 9.500 4 8.500 8.500 0 1 0 20 14.500z"/></symbol>
+  <symbol id="i-puntos" viewBox="0 0 24 24"><path d="M12 5.500v.01M12 12v.01M12 18.500v.01" stroke-width="3"/></symbol>
+  <symbol id="i-cierra" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+</svg>
+
+<script id="motor-wasm" type="application/octet-stream">/*WASM*/</script>
+<script id="motor-js" type="text/plain">/*MOTOR*/</script>
+<script>
+/*DEMO*/
+</script>
+<script>
+/*VISOR*/
+</script>
+</body>
+</html>

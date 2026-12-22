@@ -1,0 +1,515 @@
+//! Imágenes: decodificación, conversión de color y reducción a la escala visible.
+use crate::color::{cmyk, Cs};
+use crate::doc::Doc;
+use crate::obj::*;
+use crate::{ccitt, jbig2, jpeg, jpx};
+use std::rc::Rc;
+
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    /// RGBA premultiplicado.
+    pub px: Vec<u32>,
+    /// Es una máscara: sólo cuenta el canal alfa.
+    pub stencil: bool,
+}
+
+#[inline(always)]
+pub fn pack(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    r | g << 8 | b << 16 | a << 24
+}
+
+struct Src {
+    w: usize,
+    h: usize,
+    n: usize,
+    bpc: usize,
+    data: Vec<u8>,
+    /// Factor ya aplicado por el códec.
+    shift: u32,
+    cs: Option<Rc<Cs>>,
+    alpha: Option<usize>,
+}
+
+/// Decodifica con una reducción aproximada de `scale` píxeles fuente por píxel destino.
+pub fn load(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64) -> Option<Img> {
+    load_d(doc, s, res, scale, 0)
+}
+fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> Option<Img> {
+    let d = &s.dict;
+    let mut w = doc.get2(d, "Width", "W").int().unwrap_or(0).max(0) as usize;
+    let mut h = doc.get2(d, "Height", "H").int().unwrap_or(0).max(0) as usize;
+    let stencil = matches!(doc.get2(d, "ImageMask", "IM"), Obj::Bool(true));
+    let mut bpc = doc.get2(d, "BitsPerComponent", "BPC").int().unwrap_or(if stencil { 1 } else { 8 }) as usize;
+    if stencil {
+        bpc = 1;
+    }
+    let cso = doc.get2(d, "ColorSpace", "CS");
+    let mut cs = if stencil { None } else { Cs::load(doc, &cso, res) };
+    let (data, codec) = doc.data_img(s);
+    // `scale` llega sin acotar para que la máscara, a veces más fina, conserve su detalle.
+    let (raw, scale) = (scale, scale.max(1.));
+    let factor = scale as usize;
+    let mut want = 0;
+    while want < 3 && 2 << want <= factor {
+        want += 1;
+    }
+    let src = match codec {
+        Some((f, p)) => match &f[..] {
+            "DCTDecode" | "DCT" => {
+                let j = jpeg::decode(&data, want, p.get("ColorTransform").and_then(|o| o.int()))?;
+                let (fw, fh, _) = jpeg::info(&data)?;
+                w = fw;
+                h = fh;
+                Src { w: j.w, h: j.h, n: j.n, bpc: 8, data: j.data, shift: want, cs: None, alpha: None }
+            }
+            "JPXDecode" => {
+                let j = jpx::decode(&data, if factor >= 2 { (factor as f64).log2() as usize } else { 0 })?;
+                // Deducir la reducción efectiva a partir del tamaño.
+                let full = w.max(1);
+                let mut sh = 0;
+                while sh < 8 && full >> (sh + 1) >= j.w.max(1) && w > 0 && j.w.abs_diff(full.div_ceil(1 << (sh + 1))) <= 1 {
+                    sh += 1;
+                }
+                if w == 0 {
+                    w = j.w;
+                    h = j.h;
+                }
+                let colors = j.n - j.alpha.is_some() as usize;
+                let c = match (j.cs, colors) {
+                    (12, _) | (_, 4) => Cs::Cmyk,
+                    (_, 1 | 2) => Cs::Gray,
+                    _ => Cs::Rgb,
+                };
+                let mut data = j.data;
+                if (j.cs == 18 || j.sub && j.cs != 16) && colors == 3 {
+                    for p in data.chunks_exact_mut(j.n) {
+                        let (y, cb, cr) = (p[0] as f32, p[1] as f32 - 128., p[2] as f32 - 128.);
+                        p[0] = (y + 1.402 * cr) as u8;
+                        p[1] = (y - 0.344 * cb - 0.714 * cr) as u8;
+                        p[2] = (y + 1.772 * cb) as u8;
+                    }
+                }
+                let sm = doc.get(d, "SMaskInData").int().unwrap_or(0);
+                if sm == 2 {
+                    if let Some(i) = j.alpha {
+                        // Opacidad premultiplicada: deshacerla para el camino común.
+                        let t = doc.nums(d, "Matte").unwrap_or_default();
+                        for p in data.chunks_exact_mut(j.n) {
+                            let a = p[i] as f64 / 255.;
+                            for (k, v) in p[..i].iter_mut().enumerate() {
+                                let m = t.get(k).copied().unwrap_or(0.) * 255.;
+                                *v = if a > 0. { (m + (*v as f64 - m) / a).clamp(0., 255.) as u8 } else { 0 };
+                            }
+                        }
+                    }
+                }
+                Src { w: j.w, h: j.h, n: j.n, bpc: 8, data, shift: sh, cs: Some(Rc::new(c)), alpha: j.alpha }
+            }
+            "CCITTFaxDecode" | "CCF" => {
+                let p = ccitt::Params::from(&p, h);
+                let (o, _) = ccitt::decode(&data, &p);
+                if h == 0 {
+                    h = o.len() / p.cols.div_ceil(8);
+                }
+                Src { w: p.cols, h: o.len() / p.cols.div_ceil(8), n: 1, bpc: 1, data: o, shift: 0, cs: None, alpha: None }
+            }
+            "JBIG2Decode" => {
+                let g = p.get("JBIG2Globals").map(|o| doc.resolve(o)).and_then(|o| o.stream().map(|s| doc.data(s))).unwrap_or_default();
+                let b = jbig2::decode(&g, &data, w, h)?;
+                // Empaquetar: en PDF 1 = negro equivale a muestra 0.
+                let rb = w.div_ceil(8);
+                let mut o = vec![0xffu8; rb * h];
+                for (o, l) in o.chunks_exact_mut(rb).zip(b.d.chunks_exact(w)) {
+                    for (o, l) in o.iter_mut().zip(l.chunks(8)) {
+                        *o = !l.iter().enumerate().fold(0, |a, (i, v)| a | ((*v != 0) as u8) << (7 - i));
+                    }
+                }
+                Src { w, h, n: 1, bpc: 1, data: o, shift: 0, cs: None, alpha: None }
+            }
+            _ => return None,
+        },
+        None => {
+            let n = cs.as_ref().map_or(1, |c| c.n().max(1));
+            Src { w, h, n, bpc, data, shift: 0, cs: None, alpha: None }
+        }
+    };
+    if src.w == 0 || src.h == 0 || w == 0 || h == 0 || !matches!(src.bpc, 1 | 2 | 4 | 8 | 16) || w.checked_mul(h)? > 1 << 29 {
+        return None;
+    }
+    let colors = src.n - src.alpha.is_some() as usize;
+    if !stencil && cs.as_ref().is_none_or(|c| c.n() != colors) {
+        cs = src.cs.clone().filter(|c| c.n() == colors).or_else(|| Some(Rc::new(match colors { 1 | 2 => Cs::Gray, 4 => Cs::Cmyk, _ => Cs::Rgb })));
+    }
+    let r = (scale / (1u32 << src.shift) as f64).max(1.) as usize;
+    let dec = doc.get2(d, "Decode", "D").arr().map(|a| doc.num_arr(a));
+    if stencil {
+        let inv = dec.as_ref().is_some_and(|d| d.first() == Some(&1.));
+        return Some(stencil_img(&src, r, inv));
+    }
+    let cs = cs?;
+    let mask = doc.get(d, "Mask");
+    let key: Option<Vec<i64>> = mask.arr().map(|a| a.iter().map(|o| doc.resolve(o).int().unwrap_or(0)).collect());
+    let mut img = convert(&src, r, &cs, dec, key);
+    // Transparencia: SMask, máscara explícita o alfa del propio JPX.
+    let sm = doc.get(d, "SMask");
+    let m = sm.stream().or(mask.stream());
+    if let (Some(m), true) = (m, depth == 0) {
+        let mw = doc.get2(&m.dict, "Width", "W").num().unwrap_or(w as f64);
+        let explicit = sm.stream().is_none();
+        if let Some(a) = load_d(doc, m, res, raw * mw / w as f64, 1) {
+            let matte = doc.nums(&m.dict, "Matte").map(|c| cs.rgb(&c));
+            img = with_alpha(img, &a, explicit, matte);
+        }
+    }
+    Some(img)
+}
+
+fn stencil_img(s: &Src, r: usize, inv: bool) -> Img {
+    let (ow, oh) = (s.w.div_ceil(r), s.h.div_ceil(r));
+    let rb = (s.w * s.n * s.bpc).div_ceil(8);
+    let mut px = vec![0u32; ow * oh];
+    let mut acc = vec![0u32; ow];
+    for y in 0..oh {
+        acc.fill(0);
+        let y1 = ((y + 1) * r).min(s.h);
+        for sy in y * r..y1 {
+            let row = s.data.get(sy * rb..).unwrap_or(&[]);
+            if s.bpc == 1 && s.n == 1 && row.len() >= rb {
+                for (x, a) in acc.iter_mut().enumerate() {
+                    let e = ((x + 1) * r).min(s.w);
+                    let mut k = 0;
+                    if r == 1 {
+                        k = (row[x >> 3] >> (7 - (x & 7)) & 1) as u32;
+                    } else {
+                        let (x, j) = (x * r, (e - 1) >> 3);
+                        let (i, h, t) = (x >> 3, 0xffu8 >> (x & 7), 0xffu8 << (7 - ((e - 1) & 7)));
+                        for (q, v) in row[i..=j].iter().enumerate() {
+                            let v = if q == 0 { v & h } else { *v };
+                            k += (if i + q == j { v & t } else { v }).count_ones();
+                        }
+                    }
+                    *a += if inv { k } else { (e - x * r) as u32 - k };
+                }
+                continue;
+            }
+            for x in 0..s.w {
+                let v = if s.bpc == 1 { row.get(x >> 3).map_or(1, |b| b >> (7 - (x & 7)) & 1) } else { (row.get(x * s.n).copied().unwrap_or(255) > 127) as u8 };
+                acc[x / r] += ((v == 0) != inv) as u32;
+            }
+        }
+        for x in 0..ow {
+            let cnt = ((((x + 1) * r).min(s.w) - x * r) * (y1 - y * r)) as u32;
+            let a = (acc[x] * 255 + cnt / 2) / cnt;
+            px[y * ow + x] = pack(a, a, a, a);
+        }
+    }
+    Img { w: ow, h: oh, px, stencil: true }
+}
+
+fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Vec<i64>>) -> Img {
+    let (ow, oh) = (s.w.div_ceil(r), s.h.div_ceil(r));
+    let rb = (s.w * s.n * s.bpc).div_ceil(8);
+    let n = s.n;
+    let nc = n - s.alpha.is_some() as usize;
+    let max = if s.bpc == 16 { 255. } else { ((1u32 << s.bpc) - 1) as f64 };
+    let mut defd = cs.decode(s.bpc.min(8) as u32);
+    while defd.len() < nc * 2 {
+        defd.extend([0., 1.]);
+    }
+    let dec = dec.filter(|d| d.len() >= nc * 2);
+    let identity = dec.as_ref().is_none_or(|d| d[..nc * 2] == defd[..nc * 2]);
+    let dec = dec.unwrap_or(defd);
+    let inverted = !identity && nc != 0 && dec[..nc * 2].chunks_exact(2).all(|c| c == [1., 0.]);
+    let simple = cs.n() == nc && matches!(**cs, Cs::Gray | Cs::Rgb | Cs::Cmyk) && (identity || inverted);
+    let mul = if s.bpc < 8 { 255 / ((1u32 << s.bpc) - 1) as u8 } else { 1 };
+    let map = |v: u8, i: usize| dec[i * 2] + v as f64 / max * (dec[i * 2 + 1] - dec[i * 2]);
+    // Un componente: tabla de 256 colores.
+    let lut: Option<Vec<[u8; 3]>> = (nc == 1).then(|| (0..256).map(|v| cs.rgb(&[map(v as u8, 0)])).collect());
+    if let (Some(l), 1, true) = (&lut, n, key.is_none()) {
+        return Img { w: ow, h: oh, px: convert1(s, r, rb, l), stencil: false };
+    }
+    // Caché directa de colores ya convertidos (clave + 1 en la mitad alta).
+    let mut memo = vec![0u64; if lut.is_some() || simple && nc != 4 || nc > 4 { 0 } else { 1 << 14 }];
+    let mut line = vec![0u8; s.w * n];
+    let mut px = vec![0u32; ow * oh];
+    let mut acc = vec![[0u32; 4]; ow];
+    let key = key.filter(|k| k.len() >= nc * 2);
+    // Ruta directa: RGB de 8 bits a escala 1:1.
+    let rgb8 = simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
+    let direct = r == 1 && simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
+    for y in 0..oh {
+        acc.fill([0; 4]);
+        let y1 = ((y + 1) * r).min(s.h);
+        for sy in y * r..y1 {
+            let row = s.data.get(sy * rb..).unwrap_or(&[]);
+            match s.bpc {
+                8 => {
+                    let k = row.len().min(line.len());
+                    line[..k].copy_from_slice(&row[..k]);
+                    line[k..].fill(0);
+                }
+                16 => line.iter_mut().enumerate().for_each(|(i, v)| *v = row.get(i * 2).copied().unwrap_or(0)),
+                b => {
+                    let m = (1u8 << b) - 1;
+                    line.iter_mut().enumerate().for_each(|(i, v)| *v = row.get(i * b / 8).copied().unwrap_or(0) >> (8 - b - i * b % 8) & m);
+                }
+            }
+            if direct {
+                for (o, p) in px[y * ow..(y + 1) * ow].iter_mut().zip(line.chunks_exact(3)) {
+                    *o = pack(p[0] as u32, p[1] as u32, p[2] as u32, 255);
+                }
+                continue;
+            }
+            if rgb8 {
+                for (t, c) in acc.iter_mut().zip(line.chunks(3 * r)) {
+                    let s = c.chunks_exact(3).fold([0u32; 3], |s, p| [s[0] + p[0] as u32, s[1] + p[1] as u32, s[2] + p[2] as u32]);
+                    t[0] += s[0];
+                    t[1] += s[1];
+                    t[2] += s[2];
+                    t[3] += 255 * (c.len() / 3) as u32;
+                }
+                continue;
+            }
+            for (x, p) in line.chunks_exact(n).enumerate() {
+                let c = if let Some(l) = &lut {
+                    l[p[0] as usize]
+                } else if simple {
+                    let f = |v: u8| if inverted { 255 - v * mul } else { v * mul };
+                    if nc == 3 {
+                        [f(p[0]), f(p[1]), f(p[2])]
+                    } else {
+                        let k = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                        let g = |i: usize| f(p[i]) as f32 / 255.;
+                        recall(&mut memo, k, || cmyk(g(0), g(1), g(2), g(3)))
+                    }
+                } else {
+                    let k = p[..nc].iter().fold(0u32, |a, v| a << 8 | *v as u32);
+                    let f = || cs.rgb(&(0..nc).map(|i| map(p[i], i)).collect::<Vec<_>>());
+                    if nc <= 4 { recall(&mut memo, k, f) } else { f() }
+                };
+                let mut a = s.alpha.map_or(255, |i| p.get(i).copied().unwrap_or(255)) as u32;
+                if let Some(k) = &key {
+                    if (0..nc).all(|i| (k[i * 2]..=k[i * 2 + 1]).contains(&(p[i] as i64))) {
+                        a = 0;
+                    }
+                }
+                let t = &mut acc[x / r];
+                if a == 255 {
+                    t[0] += c[0] as u32;
+                    t[1] += c[1] as u32;
+                    t[2] += c[2] as u32;
+                } else {
+                    (0..3).for_each(|i| t[i] += c[i] as u32 * a / 255);
+                }
+                t[3] += a;
+            }
+        }
+        if direct {
+            continue;
+        }
+        for x in 0..ow {
+            let cnt = ((((x + 1) * r).min(s.w) - x * r) * (y1 - y * r)) as u32;
+            let t = acc[x];
+            let f = |v: u32| (v + cnt / 2) / cnt;
+            px[y * ow + x] = pack(f(t[0]), f(t[1]), f(t[2]), f(t[3]));
+        }
+    }
+    Img { w: ow, h: oh, px, stencil: false }
+}
+
+#[inline]
+fn recall(m: &mut [u64], k: u32, f: impl FnOnce() -> [u8; 3]) -> [u8; 3] {
+    let e = &mut m[(k.wrapping_mul(0x9e37_79b1) >> 18) as usize];
+    let tag = (k as u64 + 1) << 24;
+    if *e >> 24 << 24 != tag {
+        let c = f();
+        *e = tag | (c[0] as u64) << 16 | (c[1] as u64) << 8 | c[2] as u64;
+    }
+    [(*e >> 16) as u8, (*e >> 8) as u8, *e as u8]
+}
+/// Un componente sin transparencia: grises, bitonales y paletas.
+fn convert1(s: &Src, r: usize, rb: usize, lut: &[[u8; 3]]) -> Vec<u32> {
+    let (ow, oh) = (s.w.div_ceil(r), s.h.div_ceil(r));
+    let mut px = vec![0u32; ow * oh];
+    let full: Vec<u32> = lut.iter().map(|c| pack(c[0] as u32, c[1] as u32, c[2] as u32, 255)).collect();
+    let gray = lut.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
+    let id = gray && lut.iter().enumerate().all(|(i, c)| c[0] as usize == i);
+    let b = s.bpc;
+    let step = b / 8;
+    let zero = vec![0u8; rb];
+    let mut line = vec![0u8; s.w];
+    let mut cnt = vec![0u32; ow];
+    let mut acc = vec![[0u32; 3]; if gray || b == 1 { 0 } else { ow }];
+    for y in 0..oh {
+        let y1 = ((y + 1) * r).min(s.h);
+        let out = &mut px[y * ow..(y + 1) * ow];
+        cnt.fill(0);
+        acc.fill([0; 3]);
+        for sy in y * r..y1 {
+            // Las filas que falten en un flujo cortado valen cero.
+            let mut tmp;
+            let row = match s.data.get(sy * rb..(sy + 1) * rb) {
+                Some(d) => d,
+                None => match s.data.get(sy * rb..) {
+                    Some(d) => {
+                        tmp = d.to_vec();
+                        tmp.resize(rb, 0);
+                        &tmp
+                    }
+                    None => &zero,
+                },
+            };
+            if b == 1 && r > 1 {
+                // Bitonal reducida: contar unos por celda.
+                let mut x = 0;
+                for c in cnt.iter_mut() {
+                    let e = (x + r).min(s.w);
+                    let (i, j) = (x >> 3, (e - 1) >> 3);
+                    let (h, t) = (0xffu8 >> (x & 7), 0xffu8 << (7 - ((e - 1) & 7)));
+                    *c += if i == j {
+                        (row[i] & h & t).count_ones()
+                    } else {
+                        (row[i] & h).count_ones() + row[i + 1..j].iter().map(|v| v.count_ones()).sum::<u32>() + (row[j] & t).count_ones()
+                    };
+                    x = e;
+                }
+                continue;
+            }
+            let l: &[u8] = if step == 1 {
+                &row[..s.w]
+            } else {
+                if step == 2 {
+                    line.iter_mut().zip(row.chunks_exact(2)).for_each(|(o, v)| *o = v[0]);
+                } else {
+                    let (m, per) = ((1u8 << b) - 1, 8 / b);
+                    for (o, v) in line.chunks_mut(per).zip(row) {
+                        o.iter_mut().enumerate().for_each(|(i, o)| *o = v >> (8 - b - i * b) & m);
+                    }
+                }
+                &line
+            };
+            if r == 1 {
+                out.iter_mut().zip(l).for_each(|(o, v)| *o = full[*v as usize]);
+            } else if id {
+                cnt.iter_mut().zip(l.chunks(r)).for_each(|(c, l)| *c += l.iter().map(|v| *v as u32).sum::<u32>());
+            } else if gray {
+                cnt.iter_mut().zip(l.chunks(r)).for_each(|(c, l)| *c += l.iter().map(|v| full[*v as usize] & 255).sum::<u32>());
+            } else {
+                for (a, l) in acc.iter_mut().zip(l.chunks(r)) {
+                    for v in l {
+                        let p = full[*v as usize];
+                        a[0] += p & 255;
+                        a[1] += p >> 8 & 255;
+                        a[2] += p >> 16 & 255;
+                    }
+                }
+            }
+        }
+        if r == 1 {
+            continue;
+        }
+        let whole = (r * (y1 - y * r)) as u32;
+        let last = ((s.w - (ow - 1) * r) * (y1 - y * r)) as u32;
+        let (c0, c1) = (lut[0].map(|v| v as u32), lut[1].map(|v| v as u32));
+        for (x, o) in out.iter_mut().enumerate() {
+            let n = if x + 1 == ow { last } else { whole };
+            let q = |v: u32| (v + n / 2) / n;
+            *o = if b == 1 {
+                let k = cnt[x];
+                if k == 0 || k == n {
+                    full[(k > 0) as usize]
+                } else {
+                    let f = |i: usize| q(c0[i] * (n - k) + c1[i] * k);
+                    pack(f(0), f(1), f(2), 255)
+                }
+            } else if gray {
+                let v = q(cnt[x]);
+                pack(v, v, v, 255)
+            } else {
+                pack(q(acc[x][0]), q(acc[x][1]), q(acc[x][2]), 255)
+            };
+        }
+    }
+    px
+}
+
+/// Combina color y máscara llevándolos a la mayor de las dos resoluciones.
+fn with_alpha(c: Img, a: &Img, explicit: bool, matte: Option<[u8; 3]>) -> Img {
+    let (w, h) = (c.w.max(a.w), c.h.max(a.h));
+    let mut px = vec![0; w * h];
+    let same = (c.w, c.h) == (w, h);
+    if same && (a.w, a.h) == (w, h) && matte.is_none() && !a.stencil {
+        px.iter_mut().zip(&c.px).zip(&a.px).for_each(|((o, c), a)| *o = mul(*c, a & 255));
+        return Img { w, h, px, stencil: false };
+    }
+    for y in 0..h {
+        let ay = y * a.h / h;
+        let cy = y * c.h / h;
+        for x in 0..w {
+            let m = a.px[ay * a.w + x * a.w / w];
+            // El alfa de una plantilla ya significa "pintar"; como SMask vale su luminancia.
+            let m = if a.stencil { if explicit { m >> 24 } else { 255 - (m >> 24) } } else { m & 255 };
+            if m == 0 {
+                continue;
+            }
+            let p = if same { c.px[cy * c.w + x] } else { bilinear(&c, (x as f32 + 0.5) * c.w as f32 / w as f32, (y as f32 + 0.5) * c.h as f32 / h as f32) };
+            px[y * w + x] = match matte {
+                Some(t) => unmatte(p, t, m),
+                None => mul(p, m),
+            };
+        }
+    }
+    Img { w, h, px, stencil: false }
+}
+
+/// Color premezclado con un fondo `t` → premultiplicado normal.
+fn unmatte(p: u32, t: [u8; 3], a: u32) -> u32 {
+    let f = |s: u32, t: u8| ((p >> s & 255) as i32 - (t as u32 * (255 - a) / 255) as i32).clamp(0, a as i32) as u32;
+    pack(f(0, t[0]), f(8, t[1]), f(16, t[2]), a)
+}
+/// Multiplica los cuatro canales por a/255.
+#[inline(always)]
+pub fn mul(p: u32, a: u32) -> u32 {
+    let rb = (p & 0xff00ff) * a + 0x800080;
+    let ag = (p >> 8 & 0xff00ff) * a + 0x800080;
+    ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) | ((ag + (ag >> 8 & 0xff00ff)) & 0xff00ff00)
+}
+/// Muestras vecinas y peso (0..256) para una coordenada continua.
+#[inline]
+pub fn tap(u: f64, n: usize) -> (u32, u32, u32) {
+    let f = ((u - 0.5) * 256.).floor().clamp(-1e9, 1e9) as i32;
+    let (i, m) = (f >> 8, n as i32 - 1);
+    (i.clamp(0, m) as u32, (i + 1).clamp(0, m) as u32, (f & 255) as u32)
+}
+pub fn mix_rows(a: &[u32], b: &[u32], t: u32, o: &mut [u32]) {
+    if t == 0 {
+        o.copy_from_slice(a);
+        return;
+    }
+    for ((o, a), b) in o.iter_mut().zip(a).zip(b) {
+        *o = mix(*a, *b, t);
+    }
+}
+pub fn avg_rows(a: &mut [u32], b: &[u32]) {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = (*a & b) + ((*a ^ b) >> 1 & 0x7f7f7f7f);
+    }
+}
+#[inline(always)]
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let s = 256 - t;
+    let rb = ((a & 0xff00ff) * s + (b & 0xff00ff) * t) >> 8 & 0xff00ff;
+    let ag = ((a >> 8 & 0xff00ff) * s + (b >> 8 & 0xff00ff) * t) & 0xff00ff00;
+    rb | ag
+}
+#[inline(always)]
+pub fn bilinear(i: &Img, x: f32, y: f32) -> u32 {
+    let (fx, fy) = (((x - 0.5) * 256.) as i32, ((y - 0.5) * 256.) as i32);
+    let (x0, y0) = (fx >> 8, fy >> 8);
+    let (tx, ty) = ((fx & 255) as u32, (fy & 255) as u32);
+    let (mw, mh) = (i.w as i32 - 1, i.h as i32 - 1);
+    let (xa, xb) = (x0.clamp(0, mw) as usize, (x0 + 1).clamp(0, mw) as usize);
+    let (ya, yb) = (y0.clamp(0, mh) as usize * i.w, (y0 + 1).clamp(0, mh) as usize * i.w);
+    mix(mix(i.px[ya + xa], i.px[ya + xb], tx), mix(i.px[yb + xa], i.px[yb + xb], tx), ty)
+}

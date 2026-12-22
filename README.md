@@ -1,0 +1,88 @@
+# Colibrí
+
+Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 890 KB que funciona sin conexión y sin servidor.
+
+## Usarlo
+
+Abre `dist/colibri.html` en un navegador de 2023 o posterior. El archivo que abras no sale del dispositivo.
+
+Desde la terminal:
+
+```bash
+engine/target/release/colibri info archivo.pdf
+engine/target/release/colibri texto archivo.pdf
+engine/target/release/colibri dibuja archivo.pdf --paginas 1-3 --escala 2 --salida pagina-
+```
+
+## Compilar
+
+Hace falta Rust con el destino `wasm32-unknown-unknown` y Python 3. Si `wasm-opt` está en el PATH, el resultado ocupa un poco menos.
+
+```bash
+./construye.sh
+```
+
+## Cómo está hecho
+
+| Carpeta | Qué contiene |
+|---|---|
+| `engine/src/doc.rs`, `obj.rs`, `crypt.rs`, `filter.rs` | Objetos, tabla de referencias y su reparación, cifrado RC4 y AES, descompresión |
+| `engine/src/interp.rs`, `raster.rs`, `shade.rs`, `color.rs` | Órdenes de dibujo, relleno por área exacta, degradados, mezclas, color |
+| `engine/src/font.rs`, `cff.rs`, `type1.rs`, `truetype.rs`, `cmap.rs` | Tipografías |
+| `engine/src/jpeg.rs`, `jpx.rs`, `jbig2.rs`, `ccitt.rs`, `image.rs` | Imágenes |
+| `engine/src/text.rs`, `api.rs`, `wasm.rs` | Texto, índice, enlaces y la interfaz con JavaScript |
+| `web/motor.js` | Worker: una instancia del motor por hilo, con lecturas a trozos del archivo |
+| `web/visor.js` | Desplazamiento virtual, teselas, búsqueda, vista de lectura |
+| `web/demo.js` | Genera los documentos de muestra al vuelo |
+
+De dónde sale la velocidad:
+
+- El archivo se lee en bloques, y solo los que hacen falta. Para enseñar la primera página de uno de 10 000 páginas y 35 MB basta con leer 1 MB; el tamaño de las demás se completa después, en segundo plano.
+- Cada letra se dibuja una vez por tamaño y se reutiliza.
+- Las imágenes se decodifican ya reducidas al tamaño en que se van a ver.
+- La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
+
+## Mediciones
+
+Página 1 de cada PDF del corpus de pruebas de pdf.js, a 1,5×, en una máquina virtual de 4 núcleos. Mejor de 2 repeticiones (3 en el navegador). Tiempo de abrir más pintar.
+
+En el mismo Chromium sin GPU, cada motor en su worker, 276 archivos (uno de cada cuatro, repartidos por el corpus):
+
+| | Mediana | p95 | Suma |
+|---|---|---|---|
+| Colibrí | 8,9 ms | 79 ms | 5,2 s |
+| pdf.js 6.5 | 14,4 ms | 148 ms | 9,7 s |
+
+Colibrí es más rápido en 227 de 276.
+
+Fuera del navegador, 1093 archivos:
+
+| | Mediana | p95 | Suma |
+|---|---|---|---|
+| Colibrí (WebAssembly, Node) | 1,6 ms | 58 ms | 15,9 s |
+| MuPDF 1.28 (WebAssembly, Node) | 2,1 ms | 71 ms | 23,9 s |
+| PDFium (nativo) | 2,0 ms | 40 ms | 14,1 s |
+
+Tamaño comprimido: Colibrí 0,58 MB, pdf.js 0,51 MB (sin contar sus tipografías, tablas ni decodificadores aparte), MuPDF 4,7 MB.
+
+Fidelidad frente a PDFium en 1103 archivos (diferencia media por canal, de 0 a 255, en la página 1): mediana 0,08; por encima de 3 en 53 archivos. Muchas de esas diferencias son de color CMYK o calibrado, letras no incrustadas y archivos donde PDFium falla.
+
+`banco/` guarda los guiones de medida. Las rutas son las de la máquina donde se midió y hay que ajustarlas.
+
+## Lo que no hace
+
+- Editar, firmar, rellenar formularios o ejecutar JavaScript de los PDF.
+- Reconocer texto en documentos escaneados.
+- JPEG 2000 funciona, pero tarda entre dos y tres veces más que en PDFium.
+- Faltan las tablas de codificación asiáticas antiguas que no son Unicode cuando el PDF no incrusta la tipografía, y el filtro Brotli de PDF 2.0.
+- La herramienta de terminal no dibuja letras chinas, japonesas o cirílicas que el PDF no incruste. En el navegador sí se ven.
+
+## Licencia
+
+El código de Colibrí tiene licencia MIT (`LICENSE`).
+
+## Material de terceros
+
+- Tipografías de sustitución de Foxit, tomadas de PDFium: BSD de 3 cláusulas (`engine/data/LICENSE_FOXIT`).
+- Aproximación polinómica de CMYK a RGB de pdf.js: Apache 2.0, Mozilla Foundation (`engine/data/LICENSE_PDFJS`).
+- Instrument Sans: SIL Open Font License 1.1 (`web/LICENSE_INSTRUMENT_SANS`).
