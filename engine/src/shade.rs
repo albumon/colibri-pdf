@@ -25,7 +25,72 @@ impl Col {
         pack(v[0] as u32, v[1] as u32, v[2] as u32, 255)
     }
     fn at(&self, s: f64) -> u32 {
-        self.lut[(s * 511. + 0.5).clamp(0., 511.) as usize]
+        at(&self.lut, s)
+    }
+}
+
+fn at(lut: &[u32], s: f64) -> u32 {
+    lut[(s * 511. + 0.5).clamp(0., 511.) as usize]
+}
+
+/// Vértice de una malla: posición en píxeles y color (0-255), o parámetro de la función.
+type V = ((f64, f64), [f32; 3]);
+/// Donde se pintan los triángulos de una malla.
+struct Tris<'a> {
+    r: IRect,
+    px: &'a mut [u32],
+    lut: Option<&'a [u32]>,
+}
+impl Tris<'_> {
+    fn draw(&mut self, a: V, b: V, c: V) {
+        let region = self.r;
+        let (ys, ye) = (a.0 .1.min(b.0 .1).min(c.0 .1), a.0 .1.max(b.0 .1).max(c.0 .1));
+        let y0 = ((ys - 0.5).ceil() as i32).max(region.y0);
+        let y1 = ((ye + 0.5).floor() as i32).min(region.y1);
+        if y0 >= y1 {
+            return;
+        }
+        let ar = (b.0 .0 - a.0 .0) * (c.0 .1 - a.0 .1) - (c.0 .0 - a.0 .0) * (b.0 .1 - a.0 .1);
+        if ar.abs() < 1e-9 || !ar.is_finite() {
+            return;
+        }
+        for y in y0..y1 {
+            let fy = y as f64 + 0.5;
+            // Intervalo de x cubierto por la fila, con medio píxel de solape contra costuras.
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            let cy = fy.clamp(ys, ye);
+            for (p, q) in [(a.0, b.0), (b.0, c.0), (c.0, a.0)] {
+                if (p.1 <= cy && q.1 >= cy) || (q.1 <= cy && p.1 >= cy) {
+                    let x = if p.1 == q.1 { p.0 } else { p.0 + (cy - p.1) / (q.1 - p.1) * (q.0 - p.0) };
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    if p.1 == q.1 {
+                        lo = lo.min(q.0);
+                        hi = hi.max(q.0);
+                    }
+                }
+            }
+            let x0 = ((lo - 0.75).ceil().max(-1e9) as i32).max(region.x0);
+            let x1 = ((hi + 0.25).floor().min(1e9) as i32 + 1).min(region.x1);
+            for x in x0..x1 {
+                let fx = x as f64 + 0.5;
+                let u = (((b.0 .0 - fx) * (c.0 .1 - fy) - (c.0 .0 - fx) * (b.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
+                let v = (((c.0 .0 - fx) * (a.0 .1 - fy) - (a.0 .0 - fx) * (c.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
+                let w = (1. - u - v).max(0.);
+                let g = |i: usize| a.1[i] * u + b.1[i] * v + c.1[i] * w;
+                self.px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] =
+                    if let Some(l) = self.lut { at(l, g(0) as f64) } else { pack(g(0).min(255.) as u32, g(1).min(255.) as u32, g(2).min(255.) as u32, 255) };
+            }
+        }
+    }
+    /// Los triángulos entre filas seguidas de vértices de una retícula, por orden.
+    fn grid(&mut self, v: &[V], n: usize) {
+        for (p, q) in v.chunks_exact(n).zip(v.chunks_exact(n).skip(1)) {
+            for i in 0..n - 1 {
+                self.draw(p[i], p[i + 1], q[i]);
+                self.draw(p[i + 1], q[i + 1], q[i]);
+            }
+        }
     }
 }
 
@@ -239,11 +304,14 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
     let mut pos = 0usize;
     let total = b.len() * 8;
     let bits = |pos: &mut usize, n: u32| -> f64 {
-        let mut v = 0u64;
-        for _ in 0..n {
-            v = v << 1 | (b.get(*pos >> 3).copied().unwrap_or(0) >> (7 - (*pos & 7)) & 1) as u64;
-            *pos += 1;
-        }
+        // Hasta 32 bits que empiezan en cualquiera: caben en cinco bytes.
+        let i = *pos >> 3;
+        let w = match b.get(i..i + 8) {
+            Some(w) => u64::from_be_bytes(w.try_into().unwrap()),
+            None => (0..8).fold(0, |v, k| v << 8 | b.get(i + k).copied().unwrap_or(0) as u64),
+        };
+        let v = (w << (*pos & 7)).checked_shr(64 - n).unwrap_or(0);
+        *pos += n as usize;
         v as f64
     };
     let cm = ((1u64 << bc) - 1) as f64;
@@ -255,55 +323,31 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
     };
     // Color de vértice: t normalizado, o RGB.
     let color = |pos: &mut usize| -> [f32; 3] {
-        let c: Vec<f64> = (0..nc).map(|i| dec[4 + i * 2] + bits(pos, bk) / km * (dec[5 + i * 2] - dec[4 + i * 2])).collect();
+        let mut few = [0f64; 4];
+        let mut many = vec![];
+        let c = if nc <= 4 {
+            &mut few[..nc]
+        } else {
+            many.resize(nc, 0.);
+            &mut many[..]
+        };
+        for (i, c) in c.iter_mut().enumerate() {
+            *c = dec[4 + i * 2] + bits(pos, bk) / km * (dec[5 + i * 2] - dec[4 + i * 2]);
+        }
         if col.f.is_some() {
             return [((c[0] - col.t.0) / (col.t.1 - col.t.0)) as f32, 0., 0.];
         }
-        let v = col.rgb(&c);
+        let v = col.rgb(c);
         [(v & 255) as f32, (v >> 8 & 255) as f32, (v >> 16 & 255) as f32]
     };
     if region.empty() {
         return None;
     }
     let mut px = vec![0u32; region.w() * region.h()];
-    let mut tri = |a: V, b: V, c: V| {
-        let ar = (b.0 .0 - a.0 .0) * (c.0 .1 - a.0 .1) - (c.0 .0 - a.0 .0) * (b.0 .1 - a.0 .1);
-        if ar.abs() < 1e-9 || !ar.is_finite() {
-            return;
-        }
-        let (ys, ye) = (a.0 .1.min(b.0 .1).min(c.0 .1), a.0 .1.max(b.0 .1).max(c.0 .1));
-        let y0 = ((ys - 0.5).ceil() as i32).max(region.y0);
-        let y1 = ((ye + 0.5).floor() as i32).min(region.y1);
-        for y in y0..y1 {
-            let fy = y as f64 + 0.5;
-            // Intervalo de x cubierto por la fila, con medio píxel de solape contra costuras.
-            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-            let cy = fy.clamp(ys, ye);
-            for (p, q) in [(a.0, b.0), (b.0, c.0), (c.0, a.0)] {
-                if (p.1 <= cy && q.1 >= cy) || (q.1 <= cy && p.1 >= cy) {
-                    let x = if p.1 == q.1 { p.0 } else { p.0 + (cy - p.1) / (q.1 - p.1) * (q.0 - p.0) };
-                    lo = lo.min(x);
-                    hi = hi.max(x);
-                    if p.1 == q.1 {
-                        lo = lo.min(q.0);
-                        hi = hi.max(q.0);
-                    }
-                }
-            }
-            let x0 = ((lo - 0.75).ceil().max(-1e9) as i32).max(region.x0);
-            let x1 = ((hi + 0.25).floor().min(1e9) as i32 + 1).min(region.x1);
-            for x in x0..x1 {
-                let fx = x as f64 + 0.5;
-                let u = (((b.0 .0 - fx) * (c.0 .1 - fy) - (c.0 .0 - fx) * (b.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
-                let v = (((c.0 .0 - fx) * (a.0 .1 - fy) - (a.0 .0 - fx) * (c.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
-                let w = (1. - u - v).max(0.);
-                let g = |i: usize| a.1[i] * u + b.1[i] * v + c.1[i] * w;
-                px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] =
-                    if col.f.is_some() { col.at(g(0) as f64) } else { pack(g(0).min(255.) as u32, g(1).min(255.) as u32, g(2).min(255.) as u32, 255) };
-            }
-        }
-    };
-    type V = ((f64, f64), [f32; 3]);
+    let w = region.w();
+    let lut = col.f.is_some().then_some(&col.lut[..]);
+    let mut all = Tris { r: region, px: &mut px, lut };
+    let mut tri = |a: V, b: V, c: V| all.draw(a, b, c);
     match ty {
         4 => {
             let mut v: Vec<V> = vec![];
@@ -330,23 +374,38 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
             if n < 2 {
                 return None;
             }
-            let mut prev: Vec<V> = vec![];
-            while pos + (2 * bc + nc as u32 * bk) as usize * n <= total + 7 {
-                let mut row: Vec<V> = Vec::with_capacity(n);
-                for _ in 0..n {
-                    row.push((coord(&mut pos), color(&mut pos)));
-                    pos = pos.div_ceil(8) * 8;
-                }
-                if !prev.is_empty() {
-                    for i in 0..n - 1 {
-                        tri(prev[i], prev[i + 1], row[i]);
-                        tri(prev[i + 1], row[i + 1], row[i]);
+            // Por tandas de filas; la última de cada una es la primera de la siguiente.
+            const ROWS: usize = 64;
+            let mut v: Vec<V> = vec![];
+            let mut more = true;
+            while more {
+                while more && v.len() < ROWS * n {
+                    more = pos < total && pos + (2 * bc + nc as u32 * bk) as usize * n <= total + 7;
+                    if more {
+                        for _ in 0..n {
+                            v.push((coord(&mut pos), color(&mut pos)));
+                            pos = pos.div_ceil(8) * 8;
+                        }
                     }
                 }
-                prev = row;
-                if pos >= total {
-                    break;
+                #[cfg(not(target_arch = "wasm32"))]
+                let bands = if v.len() < 20_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+                #[cfg(target_arch = "wasm32")]
+                let bands = 1;
+                // Cada hilo pinta su franja con todos los triángulos, en el mismo orden.
+                let step = region.h().div_ceil(bands);
+                let band = |(i, px): (usize, &mut [u32])| {
+                    let y = region.y0 + (i * step) as i32;
+                    let r = IRect::new(region.x0, y, region.x1, y + (px.len() / w) as i32);
+                    Tris { r, px, lut }.grid(&v, n);
+                };
+                if bands < 2 {
+                    band((0, &mut px));
+                } else {
+                    std::thread::scope(|s| px.chunks_mut(step * w).enumerate().for_each(|b| drop(s.spawn(|| band(b)))));
                 }
+                let k = v.len().saturating_sub(n);
+                v.drain(..k);
             }
         }
         6 | 7 => {
