@@ -18,6 +18,10 @@ impl Layer {
     fn new(r: IRect, c: u32) -> Layer {
         Layer { r, px: vec![c; r.w() * r.h()] }
     }
+    fn line(&self, y: i32, x0: i32, x1: i32) -> &[u32] {
+        let o = (y - self.r.y0) as usize * self.r.w();
+        &self.px[o + (x0 - self.r.x0) as usize..o + (x1 - self.r.x0) as usize]
+    }
     #[inline]
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
         let o = (y - self.r.y0) as usize * self.r.w();
@@ -366,6 +370,10 @@ pub struct Render<'a> {
     /// Contenido de la página servido por otro hilo.
     pipe: Option<Reader>,
     page_area: f64,
+    /// Dentro de un grupo de knockout: lo que había al empezarlo (None, transparente).
+    knock: Option<Option<Rc<Layer>>>,
+    /// Se está pintando solo la forma de un objeto: todo opaco, sin mezclas ni máscaras suaves.
+    shape: bool,
 }
 
 /// De dónde salen las órdenes de un contenido.
@@ -708,6 +716,8 @@ impl<'a> Render<'a> {
             calls: 0,
             pipe: None,
             page_area: 0.,
+            knock: None,
+            shape: false,
         }
     }
     fn page(&mut self, i: usize, d: &Rc<Dict>) {
@@ -879,6 +889,76 @@ impl<'a> Render<'a> {
                 self.pattern(&pat, id, rgb, m, a);
             }
         }
+    }
+    /// Pinta un objeto con `f`. En un grupo de knockout sustituye a los anteriores en vez de
+    /// mezclarse con ellos: se compone con lo que había al empezar el grupo (ISO 32000-1, 11.4.6).
+    /// `soft`: si algo en él puede no ser opaco. Un objeto opaco ya tapa lo que tiene debajo.
+    fn element(&mut self, soft: bool, mut f: impl FnMut(&mut Self)) {
+        let knock = self.knock.take();
+        let r = self.gs.clip;
+        let Some(init) = knock.as_ref().filter(|_| soft && self.hidden == 0 && self.text.is_none() && !r.empty()) else {
+            f(self);
+            self.knock = knock;
+            return;
+        };
+        let gs = self.gs.clone();
+        let mut pass = |x: &mut Self, shape: bool| {
+            x.gs = gs.clone();
+            x.gs.blend = Blend::Normal;
+            if shape {
+                (x.gs.fa, x.gs.sa, x.gs.smask) = (1., 1., None);
+            }
+            x.shape = shape;
+            let prev = std::mem::replace(&mut x.layer, Layer::new(r, 0));
+            f(x);
+            x.shape = false;
+            std::mem::replace(&mut x.layer, prev)
+        };
+        // Dos veces: dónde pinta, y qué pinta con su opacidad.
+        let mut shape = pass(self, true);
+        let mut l = pass(self, false);
+        for y in r.y0..r.y1 {
+            let base = init.as_ref().map(|i| i.line(y, r.x0, r.x1));
+            let d = self.layer.row(y, r.x0, r.x1);
+            for (i, ((d, s), k)) in d.iter_mut().zip(l.row(y, r.x0, r.x1)).zip(shape.row(y, r.x0, r.x1)).enumerate() {
+                let k = *k >> 24;
+                if k == 0 && *s == 0 {
+                    continue;
+                }
+                let b = base.map_or(0, |b| b[i]);
+                let c = if gs.blend == Blend::Normal || *s == 0 { *s + mul(b, 255 - (*s >> 24)) } else { blend_px(b, *s, gs.blend) };
+                // Donde el objeto no llega queda lo anterior; en los bordes, la parte que toca.
+                let g = |sh: u32| {
+                    let v = |p: u32| (p >> sh & 255) as i32;
+                    (v(c) + ((255 - k as i32) * (v(*d) - v(b)) + 127).div_euclid(255)).clamp(0, 255) as u32
+                };
+                let a = g(24);
+                *d = pack(g(0).min(a), g(8).min(a), g(16).min(a), a);
+            }
+        }
+        self.gs.clone_from(&gs);
+        self.knock = knock;
+    }
+    /// ¿El estado actual pinta algo que no sea opaco?
+    fn soft(&self, stroke: bool) -> bool {
+        let g = &self.gs;
+        (if stroke { g.sa } else { g.fa }) < 1. || g.blend != Blend::Normal || g.smask.is_some()
+    }
+    /// ¿Puede haber transparencia en un contenido con estos recursos?
+    fn has_soft(&self, res: &Dict) -> bool {
+        let (g, x) = (self.doc.get(res, "ExtGState"), self.doc.get(res, "XObject"));
+        let any = |o: &Obj, f: &dyn Fn(&Dict) -> bool| {
+            o.dict().is_some_and(|d| {
+                d.0.iter().any(|e| match self.doc.resolve(&e.1) {
+                    Obj::Dict(d) => f(&d),
+                    Obj::Stream(s) => f(&s.dict),
+                    _ => false,
+                })
+            })
+        };
+        self.has_blend(res)
+            || any(&g, &|d| ["ca", "CA"].iter().any(|k| self.doc.get(d, k).num().is_some_and(|v| v < 1.)) || self.doc.get(d, "SMask").dict().is_some())
+            || any(&x, &|d| ["SMask", "Group"].iter().any(|k| !self.doc.get(d, k).is_null()))
     }
     fn fill(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
         if self.gs.clip.empty() {
@@ -1127,7 +1207,9 @@ impl<'a> Render<'a> {
                 None => {
                     let ex = self.rs.exact;
                     self.rs.exact |= fine;
+                    let shape = std::mem::replace(&mut self.shape, false);
                     let l = cell_of(self);
+                    self.shape = shape;
                     self.rs.exact = ex;
                     if key.0 > 0 {
                         self.hold(l.px.len() * if fine { 36 } else { 4 });
@@ -1221,6 +1303,15 @@ impl<'a> Render<'a> {
         })
     }
     fn form(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
+        if self.knock.is_some() && !self.doc.get(&f.dict, "Group").is_null() {
+            // Un grupo dentro de otro de knockout es un solo objeto.
+            let res = self.doc.get(&f.dict, "Resources").dict().cloned();
+            let soft = self.soft(false) || res.as_deref().or(pres).is_some_and(|r| self.has_soft(r));
+            return self.element(soft, |x| x.form_one(f, pres));
+        }
+        self.form_one(f, pres)
+    }
+    fn form_one(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
         // Un formulario no puede dibujarse a sí mismo, ni a través de otros.
         if self.depth > 24 || self.gs.clip.empty() || f.id.0 > 0 && self.path.contains(&f.id.0) {
             return;
@@ -1247,15 +1338,22 @@ impl<'a> Render<'a> {
         }
         if !self.gs.clip.empty() {
             let grp = self.doc.get(&d, "Group");
+            let ko = self.text.is_none()
+                && !self.shape
+                && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "K"), Obj::Bool(true)))
+                && res.is_some_and(|r| self.has_soft(r));
             let g = &self.gs;
             let needs = self.text.is_none()
                 && grp.dict().is_some_and(|x| {
                     g.fa < 1.
+                        || ko
                         || g.blend != Blend::Normal
                         || g.smask.is_some()
                         || (matches!(self.doc.get(x, "I"), Obj::Bool(true)) && res.is_some_and(|r| self.has_blend(r)))
                 });
             let isolated = self.text.is_none()
+                && !ko
+                && !self.shape
                 && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "I"), Obj::Bool(true)) || !res.is_some_and(|r| self.has_blend(r)));
             if isolated && self.form_texture(f, res, &ctm) {
                 self.gs = save;
@@ -1277,6 +1375,8 @@ impl<'a> Render<'a> {
                         fresh.row(y, r.x0, r.x1).copy_from_slice(self.layer.row(y, r.x0, r.x1));
                     }
                 }
+                let init = over.then(|| Rc::new(Layer { r, px: fresh.px.clone() }));
+                let knock = std::mem::replace(&mut self.knock, ko.then_some(init));
                 let prev = std::mem::replace(&mut self.layer, fresh);
                 let cov = std::mem::replace(&mut self.cov, vec![0; r.w() + 1]);
                 self.gs.mask = None;
@@ -1287,6 +1387,7 @@ impl<'a> Render<'a> {
                 self.sub(&b, res, ctm);
                 self.gs = outer;
                 self.cov = cov;
+                self.knock = knock;
                 let mut l = std::mem::replace(&mut self.layer, prev);
                 if over {
                     let al = (self.gs.fa.clamp(0., 1.) * 255. + 0.5) as u8;
@@ -1421,7 +1522,9 @@ impl<'a> Render<'a> {
         self.gs.blend = Blend::Normal;
         self.gs.fill = k.clone();
         self.gs.stroke = k;
+        let knock = self.knock.take();
         self.form(&f, None);
+        self.knock = knock;
         self.gs = save;
         self.night = nt;
         self.cov = cov;
@@ -1635,6 +1738,17 @@ impl<'a> Render<'a> {
         Some(f)
     }
     fn show(&mut self, s: &[u8], tm: &mut Mat, tclip: &mut Path, res: Option<&Dict>) {
+        if self.knock.is_none() {
+            return self.show_in(s, tm, tclip, res);
+        }
+        let (at, n) = (*tm, tclip.len());
+        self.element(self.soft(false) || self.soft(true), |x| {
+            *tm = at;
+            tclip.truncate(n);
+            x.show_in(s, tm, tclip, res);
+        });
+    }
+    fn show_in(&mut self, s: &[u8], tm: &mut Mat, tclip: &mut Path, res: Option<&Dict>) {
         let Some(font) = self.gs.font.clone() else { return };
         let (size, tz, rise) = (self.gs.size, self.gs.tz, self.gs.rise);
         let (tc, tw) = (self.gs.tc, self.gs.tw);
@@ -1889,6 +2003,8 @@ impl<'a> Render<'a> {
         }
         let save = self.gs.clone();
         self.depth += 1;
+        // Se guarda para otras veces: con su opacidad, aunque ahora solo interese la forma.
+        let shape = std::mem::replace(&mut self.shape, false);
         let nc = self.nocolor;
         let q = Mat([m.0[0], m.0[1], m.0[2], m.0[3], sx as f64 / 4., sy as f64 / 4.]);
         let bb = d1.as_ref().map(|d| IRect::out(q.bbox([d[2], d[3], d[4], d[5]]))).filter(|r| r.w() > 0 && r.h() > 0 && r.w() < 256 && r.h() < 256);
@@ -1920,6 +2036,7 @@ impl<'a> Render<'a> {
             self.gs = save;
         }
         self.nocolor = nc;
+        self.shape = shape;
         self.depth -= 1;
     }
 
@@ -1953,6 +2070,9 @@ impl<'a> Render<'a> {
             });
         }
         for (k, v) in &d.0 {
+            if self.shape && matches!(&**k, "CA" | "ca" | "BM" | "SMask") {
+                continue;
+            }
             let v = if &**k == "Font" { v.clone() } else { self.doc.resolve(v) };
             let n = v.num();
             match (&**k, n) {
@@ -2106,10 +2226,10 @@ impl<'a> Render<'a> {
                     let m = self.gs.ctm;
                     if vis && !path.is_empty() {
                         if matches!(op[0], b'f' | b'F' | b'B' | b'b') {
-                            self.fill(&path, &m, op.last() == Some(&b'*'));
+                            self.element(self.soft(false), |x| x.fill(&path, &m, op.last() == Some(&b'*')));
                         }
                         if matches!(op[0], b'S' | b's' | b'B' | b'b') {
-                            self.stroke(&path, &m);
+                            self.element(self.soft(true), |x| x.stroke(&path, &m));
                         }
                     }
                     if let Some(eo) = wclip.take() {
@@ -2153,9 +2273,11 @@ impl<'a> Render<'a> {
                         let sh = doc.get(&shades, k);
                         let m = self.gs.ctm;
                         if let Some(f) = shade::shader(doc, &sh, res, &m, self.gs.clip, self.night) {
-                            self.full();
-                            let a = self.gs.fa;
-                            self.paint(false, Source::Row(&*f), a);
+                            self.element(self.soft(false), |x| {
+                                x.full();
+                                let a = x.gs.fa;
+                                x.paint(false, Source::Row(&*f), a);
+                            });
                         }
                     }
                 }
@@ -2165,7 +2287,7 @@ impl<'a> Render<'a> {
                         let ok = x.dict.get("OC").is_none_or(|o| doc.oc_visible(o));
                         if ok && self.hidden == 0 {
                             if doc.get(&x.dict, "Subtype").is_name("Image") {
-                                self.image(&x, res);
+                                self.element(self.soft(false), |r| r.image(&x, res));
                             } else {
                                 self.form(&x, res);
                             }
@@ -2198,7 +2320,7 @@ impl<'a> Render<'a> {
                     let x = Rc::new(Stream { dict: d, data: Data::Mem(b[s..end.0].into()), id: (0, 0) });
                     l.p = end.1;
                     if vis {
-                        self.image(&x, res);
+                        self.element(self.soft(false), |r| r.image(&x, res));
                     }
                 }
                 // --- texto ---
@@ -2325,5 +2447,45 @@ impl<'a> Render<'a> {
             i += 1;
         }
         (b.len(), b.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Dos cuadros a media opacidad en un grupo de knockout: el segundo no se mezcla con el primero.
+    #[test]
+    fn knockout() {
+        let run = |k: &str| {
+            let form = "/A gs 1 1 0 rg 0 0 10 10 re f 0 1 0 rg 0 0 5 10 re f";
+            let page = "0 0 1 rg 0 0 10 10 re f /X Do";
+            let body = [
+                "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+                "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Contents 4 0 R/Resources<</XObject<</X 5 0 R>>>>>>".into(),
+                format!("<</Length {}>>stream\n{page}\nendstream", page.len()),
+                format!(
+                    "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Group<</S/Transparency/K {k}>>/Resources<</ExtGState<</A<</ca .5>>>>>>/Length {}>>stream\n{form}\nendstream",
+                    form.len()
+                ),
+            ];
+            let mut b = "%PDF-1.4\n".to_string();
+            let mut at = vec![];
+            for (i, o) in body.iter().enumerate() {
+                at.push(b.len());
+                b += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+            }
+            let x = b.len();
+            b += "xref\n0 6\n0000000000 65535 f \n";
+            at.iter().for_each(|a| b += &format!("{a:010} 00000 n \n"));
+            b += &format!("trailer<</Size 6/Root 1 0 R>>\nstartxref\n{x}\n%%EOF");
+            let d = Doc::open(Box::new(b.into_bytes()), b"").ok().unwrap();
+            let l = render(&d, &Caches::default(), 0, 1., IRect::new(0, 0, 10, 10), false).unwrap();
+            [2, 7].map(|x| [0, 8, 16].map(|s| (l.px[50 + x] >> s & 255) as i32))
+        };
+        let near = |a: [[i32; 3]; 2], b: [[i32; 3]; 2]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 2);
+        let (y, n) = (run("true"), run("false"));
+        assert!(near(y, [[0, 128, 128], [128, 128, 128]]), "{y:?}");
+        assert!(near(n, [[64, 191, 64], [128, 128, 128]]), "{n:?}");
     }
 }
