@@ -134,37 +134,43 @@ fn iaid(m: &mut Mq, cx: &mut [Cx], len: u32) -> usize {
 }
 
 // ---------- Tablas Huffman ----------
-/// (prefijo, bits, base, clase): clase 0 normal, 1 inferior, 2 OOB.
+/// Código canónico: los de una misma longitud son consecutivos, y las longitudes van en orden.
 #[derive(Clone)]
-struct Tab(Vec<(u32, u32, u32, i32, u8)>);
-fn assign(l: Vec<(u32, u32, i32, u8)>) -> Tab {
-    let max = l.iter().map(|x| x.0).max().unwrap_or(0);
-    let mut o = vec![];
-    let mut code = 0u32;
-    for n in 1..=max {
-        code <<= 1;
-        for e in &l {
-            if e.0 == n {
-                o.push((n, code, e.1, e.2, e.3));
-                code += 1;
-            }
-        }
+struct Tab {
+    /// Longitud, primer código, posición de su línea y cuántos hay.
+    lens: Vec<(u32, u32, usize, usize)>,
+    /// (bits, base, clase): clase 0 normal, 1 inferior, 2 OOB.
+    lines: Vec<(u32, i32, u8)>,
+}
+fn assign(mut l: Vec<(u32, u32, i32, u8)>) -> Tab {
+    l.retain(|e| (1..32).contains(&e.0));
+    // Estable: a igual longitud, el orden de la tabla.
+    l.sort_by_key(|e| e.0);
+    let mut t = Tab { lens: vec![], lines: vec![] };
+    let (mut code, mut len) = (0u32, 0);
+    for same in l.chunk_by(|a, b| a.0 == b.0) {
+        let n = same[0].0;
+        code = code.checked_shl(n - len).unwrap_or(0);
+        len = n;
+        t.lens.push((n, code, t.lines.len(), same.len()));
+        code = code.wrapping_add(same.len() as u32);
+        t.lines.extend(same.iter().map(|e| (e.1, e.2, e.3)));
     }
-    Tab(o)
+    t
 }
 impl Tab {
     fn get(&self, r: &mut Rd) -> Option<Option<i32>> {
         let (mut code, mut n) = (0, 0);
-        for e in &self.0 {
-            while n < e.0 {
-                code = code << 1 | r.bits(1)?;
-                n += 1;
-            }
-            if code == e.1 {
-                return Some(match e.4 {
+        for &(len, first, at, count) in &self.lens {
+            code = code << (len - n) | r.bits((len - n) as usize)?;
+            n = len;
+            let k = code.wrapping_sub(first) as usize;
+            if k < count {
+                let (bits, base, class) = self.lines[at + k];
+                return Some(match class {
                     2 => None,
-                    1 => Some(e.3.wrapping_sub(r.bits(e.2 as usize)? as i32)),
-                    _ => Some(e.3.wrapping_add(r.bits(e.2 as usize)? as i32)),
+                    1 => Some(base.wrapping_sub(r.bits(bits as usize)? as i32)),
+                    _ => Some(base.wrapping_add(r.bits(bits as usize)? as i32)),
                 });
             }
         }
@@ -502,7 +508,7 @@ fn segments(b: &[u8]) -> Vec<Seg<'_>> {
 
 /// Medidas de un mapa de bits que se aceptan; más allá los datos están dañados.
 fn sane(w: usize, h: usize) -> Option<()> {
-    (w.checked_mul(h)? < 1 << 28 && w < 1 << 20).then_some(())
+    (w.checked_mul(h.max(1))? < 1 << 28).then_some(())
 }
 fn mmr(b: &[u8], w: usize, h: usize) -> Option<(Bm, usize)> {
     sane(w, h)?;
@@ -847,4 +853,31 @@ fn segment(s: &Seg, c: &mut Ctx, pw: usize, ph: usize) -> Option<()> {
         _ => {}
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Códigos de una tabla con miles de líneas, y con longitudes saltadas o a cero.
+    #[test]
+    fn tabla_larga() {
+        let t = assign((0..5000).map(|i| (if i % 7 == 3 { 0 } else if i < 6 { 4 } else { 14 }, 0, i, 0)).collect());
+        // Los cinco primeros, de 4 bits; los demás empiezan en 5 << 10.
+        let mut want: Vec<(u32, u32, i32)> = (0..6).filter(|i| *i != 3).enumerate().map(|(k, i)| (4, k as u32, i)).collect();
+        want.extend((6..5000).filter(|i| i % 7 != 3).enumerate().map(|(k, i)| (14, (5 << 10) + k as u32, i)));
+        let (mut bytes, mut acc, mut n) = (vec![], 0u64, 0);
+        for w in &want {
+            acc = acc << w.0 | w.1 as u64;
+            n += w.0;
+            while n >= 8 {
+                n -= 8;
+                bytes.push((acc >> n) as u8);
+            }
+        }
+        bytes.extend([(acc << (8 - n)) as u8, 0, 0]);
+        let mut r = Rd::new(&bytes);
+        for w in &want {
+            assert_eq!(t.int(&mut r), Some(w.2));
+        }
+    }
 }
