@@ -122,7 +122,7 @@ impl Func {
         if range.len() != n * 2 {
             return None;
         }
-        let p = fast.get_or_init(|| crate::ps::Program::new(code, dom.len() / 2, n, &dom.chunks_exact(2).map(|d| d[0] >= 0.).collect::<Vec<_>>()).map(std::rc::Rc::new));
+        let p = fast.get_or_init(|| crate::ps::Program::new(code, dom.len() / 2, n, dom).map(std::rc::Rc::new));
         Some((p.clone()?, dom, range))
     }
     fn ps(l: &mut Lexer, depth: u32) -> Option<Vec<Ps>> {
