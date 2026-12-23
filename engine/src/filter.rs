@@ -436,6 +436,94 @@ fn rle(b: &[u8]) -> Vec<u8> {
     o
 }
 
+/// Deshace el filtro PNG `kind` de los `len` primeros bytes de una fila. `up`: la anterior ya
+/// deshecha, o vacía si es la primera.
+pub fn unpng(kind: u8, cur: &mut [u8], up: &[u8], len: usize, bpp: usize) {
+    match bpp {
+        1 => unpng_n::<1>(kind, cur, up, len),
+        3 => unpng_n::<3>(kind, cur, up, len),
+        4 => unpng_n::<4>(kind, cur, up, len),
+        _ => unpng_any(kind, cur, up, len, bpp),
+    }
+}
+/// Con el número de canales conocido, los filtros que dependen del píxel anterior lo llevan en
+/// registros y tratan todos los canales a la vez.
+fn unpng_n<const B: usize>(kind: u8, cur: &mut [u8], up: &[u8], len: usize) {
+    if up.is_empty() || !matches!(kind, 1 | 3 | 4) || len % B != 0 {
+        return unpng_any(kind, cur, up, len, B);
+    }
+    let (cur, up) = (cur[..len].chunks_exact_mut(B), up[..len].chunks_exact(B));
+    let mut a = [0u8; B];
+    match kind {
+        1 => {
+            for p in cur {
+                for k in 0..B {
+                    a[k] = a[k].wrapping_add(p[k]);
+                }
+                p.copy_from_slice(&a);
+            }
+        }
+        3 => {
+            for (p, u) in cur.zip(up) {
+                for k in 0..B {
+                    a[k] = p[k].wrapping_add(((a[k] as u16 + u[k] as u16) / 2) as u8);
+                }
+                p.copy_from_slice(&a);
+            }
+        }
+        _ => {
+            let mut c = [0u8; B];
+            for (p, u) in cur.zip(up) {
+                for k in 0..B {
+                    let (x, y, z) = (a[k] as i16, u[k] as i16, c[k] as i16);
+                    let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs());
+                    let v = if pb <= pc { y } else { z };
+                    let v = if pa <= pb && pa <= pc { x } else { v };
+                    a[k] = p[k].wrapping_add(v as u8);
+                    c[k] = u[k];
+                }
+                p.copy_from_slice(&a);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn unpng_any(kind: u8, cur: &mut [u8], up: &[u8], len: usize, bpp: usize) {
+    let cur = &mut cur[..len];
+    let first = up.is_empty();
+    let up = if first { up } else { &up[..len] };
+    match kind {
+        1 => {
+            for i in bpp..len {
+                cur[i] = cur[i].wrapping_add(cur[i - bpp]);
+            }
+        }
+        2 if !first => {
+            for (c, u) in cur.iter_mut().zip(up) {
+                *c = c.wrapping_add(*u);
+            }
+        }
+        3 => {
+            for i in 0..len {
+                let l = if i >= bpp { cur[i - bpp] as u32 } else { 0 };
+                let u = if first { 0 } else { up[i] as u32 };
+                cur[i] = cur[i].wrapping_add(((l + u) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..len {
+                let a = if i >= bpp { cur[i - bpp] as i32 } else { 0 };
+                let u = if first { 0 } else { up[i] as i32 };
+                let c = if i >= bpp && !first { up[i - bpp] as i32 } else { 0 };
+                let (pa, pb, pc) = ((u - c).abs(), (a - c).abs(), (a + u - 2 * c).abs());
+                let v = if pa <= pb && pa <= pc { a } else if pb <= pc { u } else { c };
+                cur[i] = cur[i].wrapping_add(v as u8);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn predictor(mut b: Vec<u8>, p: &Dict) -> Vec<u8> {
     let gi = |k: &str, d: i64| p.get(k).and_then(|o| o.int()).unwrap_or(d).max(1) as usize;
     let pred = gi("Predictor", 1);
@@ -487,37 +575,7 @@ pub fn predictor(mut b: Vec<u8>, p: &Dict) -> Vec<u8> {
         let s = &src[1..];
         cur[..s.len()].copy_from_slice(s);
         let len = s.len();
-        match src[0] {
-            1 => {
-                for i in bpp..len {
-                    cur[i] = cur[i].wrapping_add(cur[i - bpp]);
-                }
-            }
-            2 if y > 0 => {
-                for (c, u) in cur[..len].iter_mut().zip(up) {
-                    *c = c.wrapping_add(*u);
-                }
-            }
-            3 => {
-                for i in 0..len {
-                    let l = if i >= bpp { cur[i - bpp] as u32 } else { 0 };
-                    let u = if y > 0 { up[i] as u32 } else { 0 };
-                    cur[i] = cur[i].wrapping_add(((l + u) / 2) as u8);
-                }
-            }
-            4 => {
-                for i in 0..len {
-                    let a = if i >= bpp { cur[i - bpp] as i32 } else { 0 };
-                    let u = if y > 0 { up[i] as i32 } else { 0 };
-                    let c = if i >= bpp && y > 0 { up[i - bpp] as i32 } else { 0 };
-                    let p = a + u - c;
-                    let (pa, pb, pc) = ((p - a).abs(), (p - u).abs(), (p - c).abs());
-                    let v = if pa <= pb && pa <= pc { a } else if pb <= pc { u } else { c };
-                    cur[i] = cur[i].wrapping_add(v as u8);
-                }
-            }
-            _ => {}
-        }
+        unpng(src[0], cur, up, len, bpp);
     }
     let last = b.len() % (row + 1);
     if last > 0 {
