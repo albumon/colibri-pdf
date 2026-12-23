@@ -332,6 +332,8 @@ pub struct Caches {
     /// Grupos diminutos muy repetidos: dibujos por formulario y texturas ya hechas.
     seen: RefCell<HashMap<u32, u32>>,
     forms: RefCell<HashMap<FKey, Rc<Mips>>>,
+    /// Formularios en los que algo puede mezclarse con el fondo.
+    blends: RefCell<HashMap<u32, bool>>,
     /// Celdas de mosaico ya pintadas.
     cells: RefCell<HashMap<CKey, Rc<Cell_>>>,
     held: Cell<usize>,
@@ -1336,6 +1338,51 @@ impl<'a> Render<'a> {
             })
         })
     }
+    /// ¿Algo dibujado con estos recursos, a cualquier profundidad, puede mezclarse con el fondo?
+    /// Lo que hay dentro de un grupo aislado no lo alcanza.
+    fn blends_in(&self, res: &Dict, seen: &mut Vec<u32>) -> bool {
+        if self.has_blend(res) {
+            return true;
+        }
+        ["XObject", "Pattern"].iter().any(|k| {
+            let l = self.doc.get(res, k);
+            l.dict().is_some_and(|l| {
+                l.0.iter().any(|e| {
+                    if let Obj::Ref(n, _) = e.1 {
+                        if seen.contains(&n) {
+                            return false;
+                        }
+                        // Con recursos desmedidos no se mira más: se supone que sí.
+                        if seen.len() >= 1000 {
+                            return true;
+                        }
+                        seen.push(n);
+                    }
+                    let o = self.doc.resolve(&e.1);
+                    let Some(x) = o.stream() else { return false };
+                    let g = self.doc.get(&x.dict, "Group");
+                    if g.dict().is_some_and(|g| matches!(self.doc.get(g, "I"), Obj::Bool(true))) {
+                        return false;
+                    }
+                    let r = self.doc.get(&x.dict, "Resources");
+                    r.dict().is_some_and(|r| self.blends_in(r, seen))
+                })
+            })
+        })
+    }
+    /// Lo mismo para un formulario; se recuerda si sus recursos son suyos.
+    fn blends(&self, f: &Stream, res: Option<&Dict>) -> bool {
+        let Some(res) = res else { return false };
+        let own = f.id.0 > 0 && !self.doc.get(&f.dict, "Resources").is_null();
+        if let Some(b) = own.then(|| self.c.blends.borrow().get(&f.id.0).copied()).flatten() {
+            return b;
+        }
+        let b = self.blends_in(res, &mut vec![f.id.0]);
+        if own {
+            self.c.blends.borrow_mut().insert(f.id.0, b);
+        }
+        b
+    }
     fn form(&mut self, f: &Rc<Stream>, pres: Option<&Dict>) {
         if self.knock.is_some() && !self.doc.get(&f.dict, "Group").is_null() {
             // Un grupo dentro de otro de knockout es un solo objeto.
@@ -1376,6 +1423,7 @@ impl<'a> Render<'a> {
                 && !self.shape
                 && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "K"), Obj::Bool(true)))
                 && res.is_some_and(|r| self.has_soft(r));
+            let blends = self.text.is_none() && !grp.is_null() && self.blends(f, res);
             let g = &self.gs;
             let needs = self.text.is_none()
                 && grp.dict().is_some_and(|x| {
@@ -1383,12 +1431,12 @@ impl<'a> Render<'a> {
                         || ko
                         || g.blend != Blend::Normal
                         || g.smask.is_some()
-                        || (matches!(self.doc.get(x, "I"), Obj::Bool(true)) && res.is_some_and(|r| self.has_blend(r)))
+                        || (matches!(self.doc.get(x, "I"), Obj::Bool(true)) && blends)
                 });
             let isolated = self.text.is_none()
                 && !ko
                 && !self.shape
-                && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "I"), Obj::Bool(true)) || !res.is_some_and(|r| self.has_blend(r)));
+                && grp.dict().is_some_and(|x| matches!(self.doc.get(x, "I"), Obj::Bool(true)) || !blends);
             if isolated && self.form_texture(f, res, &ctm) {
                 self.gs = save;
                 return;
@@ -1402,7 +1450,7 @@ impl<'a> Render<'a> {
                 // y después se interpola entre fondo y copia.
                 let over = outer.blend == Blend::Normal
                     && grp.dict().is_some_and(|x| !matches!(self.doc.get(x, "I"), Obj::Bool(true)))
-                    && res.is_some_and(|r| self.has_blend(r));
+                    && blends;
                 let mut fresh = Layer::new(r, 0);
                 if over {
                     for y in r.y0..r.y1 {
