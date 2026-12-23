@@ -1,7 +1,6 @@
 //! Reparto de una página entre hilos: cada uno abre el documento por su cuenta y pinta una franja.
 use crate::doc::Doc;
 use crate::interp::{self, Caches};
-use crate::pipe::Pipe;
 use crate::raster::IRect;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,7 +16,7 @@ pub fn page(open: &(dyn Fn() -> Option<Doc> + Sync), doc: &Doc, c: &Caches, page
     for piped in [true, false] {
         let mut px = vec![0u32; r.w() * r.h()];
         let bad = AtomicUsize::new(0);
-        let (pipe, readers) = Pipe::new(if piped { bands } else { 0 });
+        let (pipe, readers) = crate::pipe::Pipe::new(if piped { bands } else { 0 });
         let mut readers = readers.into_iter();
         std::thread::scope(|s| {
             if piped {
