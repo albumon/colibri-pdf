@@ -176,13 +176,24 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     let cs = cs?;
     let n = cs.n();
     let rb = w.checked_mul(n)?;
-    if n == 0 || n > 4 || rb.checked_mul(h)? < 128 << 20 || ["Mask", "SMask", "Decode", "D"].iter().any(|k| !doc.get(&s.dict, k).is_null()) {
+    if n == 0 || n > 4 || rb.checked_mul(h)? < 128 << 20 || ["Mask", "SMask"].iter().any(|k| !doc.get(&s.dict, k).is_null()) {
+        return None;
+    }
+    // Un `Decode` que no cambia nada no estorba.
+    let dec = doc.get2(&s.dict, "Decode", "D");
+    if !dec.is_null() && !dec.arr().is_some_and(|a| doc.num_arr(a) == cs.decode(8)) {
         return None;
     }
     let f = doc.filters(s);
-    let flate = match &f[..] {
-        [] => false,
-        [(k, p)] if matches!(&k[..], "FlateDecode" | "Fl") && p.get("Predictor").and_then(|o| o.int()).unwrap_or(1) < 2 => true,
+    let int = |p: &Dict, k: &str, d: i64| p.get(k).and_then(|o| o.int()).unwrap_or(d);
+    let (flate, png) = match &f[..] {
+        [] => (false, false),
+        [(k, p)] if matches!(&k[..], "FlateDecode" | "Fl") => match int(p, "Predictor", 1) {
+            ..=1 => (true, false),
+            // Filas PNG del ancho de la imagen: se deshacen una a una.
+            10.. if int(p, "Colors", 1) == n as i64 && int(p, "BitsPerComponent", 8) == 8 && int(p, "Columns", 1) == w as i64 => (true, true),
+            _ => return None,
+        },
         _ => return None,
     };
     let (off, len) = doc.span(s)?;
@@ -192,6 +203,7 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     }
     let (ow, oh) = (w.div_ceil(r), h.div_ceil(r));
     let mut red = Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * n], out: Vec::with_capacity(ow * oh * n) };
+    let mut rows = Rows { rb, n, png: png.then(|| (vec![], vec![])) };
     let mut pos = 0;
     let mut next = |b: &mut Vec<u8>| {
         let k = (len - pos).min(1 << 20) as usize;
@@ -217,7 +229,7 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Un hilo descomprime y otro promedia.
+        // Un hilo descomprime, otro deshace los filtros PNG, si los hay, y otro promedia.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         red = std::thread::scope(|sc| {
             let t = sc.spawn(move || {
@@ -229,17 +241,62 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
                 }
                 red
             });
-            go(&mut |b| tx.send(b.to_vec()).is_ok());
-            drop(tx);
+            if png {
+                let (raw, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+                sc.spawn(move || {
+                    let mut buf = Vec::with_capacity(1 << 20);
+                    for b in rx {
+                        let ok = rows.push(&b, &mut |l| {
+                            buf.extend_from_slice(l);
+                            buf.len() < 1 << 20 || tx.send(std::mem::replace(&mut buf, Vec::with_capacity(1 << 20))).is_ok()
+                        });
+                        if !ok {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(buf);
+                });
+                go(&mut |b| raw.send(b.to_vec()).is_ok());
+            } else {
+                go(&mut |b| tx.send(b.to_vec()).is_ok());
+                drop(tx);
+            }
             t.join().unwrap()
         });
     }
     #[cfg(target_arch = "wasm32")]
-    go(&mut |b| red.push(b));
+    go(&mut |b| rows.push(b, &mut |l| red.push(l)));
     red.end();
     red.out.resize(ow * oh * n, 0);
     let src = Src { w: ow, h: oh, n, bpc: 8, data: red.out, shift: 0, cs: None, alpha: None };
     Some(convert(&src, 1, cs, None, None))
+}
+/// Deshace los filtros PNG, si los hay, fila a fila.
+struct Rows {
+    rb: usize,
+    n: usize,
+    /// Fila en curso y fila anterior, cada una con el byte de su filtro delante.
+    png: Option<(Vec<u8>, Vec<u8>)>,
+}
+impl Rows {
+    /// `out` recibe filas enteras (o los trozos tal cual, sin filtros) y dice si quiere más.
+    fn push(&mut self, mut b: &[u8], out: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let Some((cur, up)) = &mut self.png else { return out(b) };
+        while !b.is_empty() {
+            let k = (self.rb + 1 - cur.len()).min(b.len());
+            cur.extend_from_slice(&b[..k]);
+            b = &b[k..];
+            if cur.len() > self.rb {
+                crate::filter::unpng(cur[0], &mut cur[1..], up.get(1..).unwrap_or(&[]), self.rb, self.n);
+                if !out(&cur[1..]) {
+                    return false;
+                }
+                std::mem::swap(cur, up);
+                cur.clear();
+            }
+        }
+        true
+    }
 }
 /// Acumula filas de bytes y emite medias de celdas de r × r.
 struct Reduce {
@@ -674,4 +731,36 @@ pub fn bilinear(i: &Img, x: f32, y: f32) -> u32 {
     let (xa, xb) = (x0.clamp(0, mw) as usize, (x0 + 1).clamp(0, mw) as usize);
     let (ya, yb) = (y0.clamp(0, mh) as usize * i.w, (y0 + 1).clamp(0, mh) as usize * i.w);
     mix(mix(i.px[ya + xa], i.px[ya + xb], tx), mix(i.px[yb + xa], i.px[yb + xb], tx), ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Reducir por trozos una imagen con filtros PNG da lo mismo que deshacerlos antes de golpe.
+    #[test]
+    fn filas_png_por_trozos() {
+        let mut s = 9u64;
+        let mut rnd = |n: u64| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) % n
+        };
+        for n in [1, 3, 4] {
+            let (w, h, r) = (101, 53, 7);
+            let rb = w * n;
+            let raw: Vec<u8> = (0..h).flat_map(|y| std::iter::once((y % 6) as u8).chain((0..rb).map(|_| rnd(256) as u8)).collect::<Vec<_>>()).collect();
+            let p = Dict(vec![("Predictor".into(), Obj::Int(15)), ("Colors".into(), Obj::Int(n as i64)), ("Columns".into(), Obj::Int(w as i64))].into_iter().collect());
+            let new = || Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; w.div_ceil(r) * n], out: vec![] };
+            let mut want = new();
+            want.push(&crate::filter::predictor(raw.clone(), &p));
+            want.end();
+            for cut in [1, 5, rb, rb + 1, 5000, 1 << 20] {
+                let (mut got, mut rows) = (new(), Rows { rb, n, png: Some((vec![], vec![])) });
+                raw.chunks(cut).for_each(|c| {
+                    rows.push(c, &mut |l| got.push(l));
+                });
+                got.end();
+                assert!(got.out == want.out, "{n} canales, trozos de {cut}");
+            }
+        }
+    }
 }
