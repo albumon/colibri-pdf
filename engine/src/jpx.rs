@@ -346,10 +346,8 @@ fn codestream(b: &[u8], reduce: usize, raw: bool) -> Option<Jpx> {
             tcs.push(build([ax0.div_ceil(c.dx), ay0.div_ceil(c.dy), ax1.div_ceil(c.dx), ay1.div_ceil(c.dy)], &cods[i], &qcds[i], c)?);
         }
         packets(&body, &mut tcs, &comps, [ax0, ay0, ax1, ay1]);
-        let mut planes = vec![];
-        for tc in &tcs {
-            planes.push(reconstruct(tc, &body, red));
-        }
+        let blocks: Vec<_> = all_blocks(&tcs, &body, red).into_iter().map(|b| std::sync::Mutex::new(Some(b))).collect();
+        let mut planes = crate::par::map(tcs.len(), (ax1 - ax0) * (ay1 - ay0) > 1 << (16 + 2 * red), |i| reconstruct(&tcs[i], blocks[i].lock().unwrap().take().unwrap_or_default(), red));
         if cods[0].mct && n >= 3 && planes[0].len() == planes[1].len() && planes[0].len() == planes[2].len() {
             let (a, r) = planes.split_at_mut(1);
             let (bb, c) = r.split_at_mut(1);
@@ -615,176 +613,255 @@ enum Bits<'a> {
     Mq(Mq<'a>),
     Raw(Raw<'a>),
 }
-const SIG: u8 = 1;
-const NEG: u8 = 2;
-const VIS: u8 = 4;
-const REF: u8 = 8;
+/// De dónde salen las decisiones: codificador aritmético o bits sueltos.
+trait Coin {
+    const RAW: bool;
+    fn next(&mut self, cx: &mut Cx) -> u32;
+}
+impl Coin for Mq<'_> {
+    const RAW: bool = false;
+    #[inline(always)]
+    fn next(&mut self, cx: &mut Cx) -> u32 {
+        self.bit(cx)
+    }
+}
+impl Coin for Raw<'_> {
+    const RAW: bool = true;
+    #[inline(always)]
+    fn next(&mut self, _: &mut Cx) -> u32 {
+        self.bit()
+    }
+}
+// Cada muestra lleva anotado qué vecinas son ya significativas y el signo de las cuatro directas:
+// se escribe una vez al descubrirlas y todas las pasadas lo leen de un golpe.
+const W: u16 = 1;
+const E: u16 = 2;
+const N: u16 = 4;
+const S: u16 = 8;
+const NW: u16 = 16;
+const NE: u16 = 32;
+const SW: u16 = 64;
+const SE: u16 = 128;
+const NEAR: u16 = 255;
+const SIG: u16 = 256;
+const VIS: u16 = 512;
+const REF: u16 = 1024;
+/// Signo negativo de la vecina: bits 12 (oeste), 13 (este), 14 (norte) y 15 (sur).
+const NEG: u32 = 1 << 31;
 
+/// Contexto de significación por tipo de banda y vecinas.
+const ZC: [[u8; 256]; 4] = {
+    let mut t = [[0u8; 256]; 4];
+    let mut i = 0;
+    while i < 1024 {
+        let (k, f) = (i >> 8, (i & 255) as u16);
+        let mut h = (f & 1) + (f >> 1 & 1);
+        let mut v = (f >> 2 & 1) + (f >> 3 & 1);
+        let d = (f >> 4 & 1) + (f >> 5 & 1) + (f >> 6 & 1) + (f >> 7 & 1);
+        t[k][f as usize] = if k == 3 {
+            let hv = h + v;
+            match d {
+                0 => if hv > 2 { 2 } else { hv as u8 },
+                1 => 3 + if hv > 2 { 2 } else { hv as u8 },
+                2 => 6 + (hv > 0) as u8,
+                _ => 8,
+            }
+        } else {
+            if k == 1 {
+                (h, v) = (v, h);
+            }
+            match (h, v, d) {
+                (2, ..) => 8,
+                (1, 1.., _) => 7,
+                (1, 0, 1..) => 6,
+                (1, 0, 0) => 5,
+                (_, 2, _) => 4,
+                (_, 1, _) => 3,
+                (_, _, 0) => 0,
+                (_, _, 1) => 1,
+                _ => 2,
+            }
+        };
+        i += 1;
+    }
+    t
+};
+/// Contexto de signo << 1 | inversión, por vecinas directas y sus signos.
+const SC: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        // Contribución de dos vecinas opuestas, limitada a -1..1.
+        let mut c = [0i32; 2];
+        let mut k = 0;
+        while k < 4 {
+            if i >> k & 1 == 1 {
+                c[k >> 1] += if i >> (k + 4) & 1 == 1 { -1 } else { 1 };
+            }
+            k += 1;
+        }
+        let (h, v) = (c[0].signum(), c[1].signum());
+        let (cx, x) = match (h, v) {
+            (1, 1) => (13, 0),
+            (1, 0) => (12, 0),
+            (1, _) => (11, 0),
+            (0, 1) => (10, 0),
+            (0, 0) => (9, 0),
+            (0, _) => (10, 1),
+            (_, 1) => (11, 1),
+            (_, 0) => (12, 1),
+            _ => (13, 1),
+        };
+        t[i] = cx << 1 | x;
+        i += 1;
+    }
+    t
+};
 struct T1 {
     w: usize,
     h: usize,
+    /// Muestras por franja de cuatro filas, con una columna de margen a cada lado.
     st: usize,
-    f: Vec<u8>,
+    f: Vec<u16>,
+    /// Magnitud, con el signo en el bit alto.
     v: Vec<u32>,
     cx: [Cx; 19],
     kind: usize,
     causal: bool,
 }
 impl T1 {
+    fn new(w: usize, h: usize, kind: usize, causal: bool) -> T1 {
+        let st = (w + 2) * 4;
+        let mut t = T1 { w, h, st, f: vec![0; st * (h.div_ceil(4) + 2)], v: vec![0; w * h], cx: [0; 19], kind, causal };
+        t.reset();
+        t
+    }
     fn reset(&mut self) {
         self.cx = [0; 19];
         self.cx[0] = 4 << 1;
         self.cx[17] = 3 << 1;
         self.cx[18] = 46 << 1;
     }
-    /// Vecinos: (horizontales, verticales, diagonales)
+    /// Descubre la muestra `p` (fila `j` de su franja): lee su signo y avisa a las vecinas.
     #[inline(always)]
-    fn nb(&self, p: usize, last: bool) -> (u8, u8, u8) {
-        let (f, s) = (&self.f, self.st);
-        let g = |i: usize| f[i] & SIG;
-        let dn = if last { 0 } else { g(p + s) };
-        let dd = if last { 0 } else { g(p + s - 1) + g(p + s + 1) };
-        (g(p - 1) + g(p + 1), g(p - s) + dn, g(p - s - 1) + g(p - s + 1) + dd)
-    }
-    #[inline(always)]
-    fn zc(&self, p: usize, last: bool) -> usize {
-        let (mut h, mut v, d) = self.nb(p, last);
-        if self.kind == 3 {
-            let hv = h + v;
-            return match d {
-                0 => hv.min(2) as usize,
-                1 => 3 + hv.min(2) as usize,
-                2 => 6 + hv.min(1) as usize,
-                _ => 8,
-            };
-        }
-        if self.kind == 1 {
-            std::mem::swap(&mut h, &mut v);
-        }
-        match (h, v, d) {
-            (2, ..) => 8,
-            (1, 1.., _) => 7,
-            (1, 0, 1..) => 6,
-            (1, 0, 0) => 5,
-            (_, 2, _) => 4,
-            (_, 1, _) => 3,
-            (_, _, d) => d.min(2) as usize,
-        }
-    }
-    fn sign(&mut self, b: &mut Bits, p: usize, last: bool) {
-        let c = |f: u8| if f & SIG == 0 { 0i32 } else if f & NEG != 0 { -1 } else { 1 };
-        let s = match b {
-            Bits::Raw(r) => r.bit(),
-            Bits::Mq(m) => {
-                let h = (c(self.f[p - 1]) + c(self.f[p + 1])).clamp(-1, 1);
-                let v = (c(self.f[p - self.st]) + if last { 0 } else { c(self.f[p + self.st]) }).clamp(-1, 1);
-                let (cx, x) = match (h, v) {
-                    (1, 1) => (13, 0),
-                    (1, 0) => (12, 0),
-                    (1, _) => (11, 0),
-                    (0, 1) => (10, 0),
-                    (0, 0) => (9, 0),
-                    (0, _) => (10, 1),
-                    (_, 1) => (11, 1),
-                    (_, 0) => (12, 1),
-                    _ => (13, 1),
-                };
-                m.bit(&mut self.cx[cx]) ^ x
-            }
+    fn sign<C: Coin>(&mut self, m: &mut C, cx: &mut [Cx; 19], p: usize, j: usize, i: usize, one: u32) {
+        let f = self.f[p];
+        let neg = if C::RAW {
+            m.next(&mut 0)
+        } else {
+            let t = SC[(f & 15 | f >> 12 << 4) as usize];
+            m.next(&mut cx[(t >> 1) as usize]) ^ (t & 1) as u32
         };
-        self.f[p] |= SIG | if s == 1 { NEG } else { 0 };
+        self.v[i] |= one | neg << 31;
+        self.f[p] |= SIG;
+        let n = neg as u16;
+        let up = if j > 0 { p - 1 } else { p + 3 - self.st };
+        let dn = if j < 3 { p + 1 } else { p - 3 + self.st };
+        self.f[p - 4] |= E | n << 13;
+        self.f[p + 4] |= W | n << 12;
+        self.f[dn] |= N | n << 14;
+        self.f[dn - 4] |= NE;
+        self.f[dn + 4] |= NW;
+        // En modo causal una franja no ve la siguiente.
+        if j > 0 || !self.causal {
+            self.f[up] |= S | n << 15;
+            self.f[up - 4] |= SE;
+            self.f[up + 4] |= SW;
+        }
     }
     fn pass(&mut self, b: &mut Bits, kind: usize, bp: u32) {
+        match b {
+            Bits::Mq(m) => {
+                // En variables locales: el compilador las deja en registros.
+                let mut l = *m;
+                match kind {
+                    0 => self.run::<0, _>(&mut l, bp),
+                    1 => self.run::<1, _>(&mut l, bp),
+                    _ => self.run::<2, _>(&mut l, bp),
+                }
+                *m = l;
+            }
+            Bits::Raw(r) => match kind {
+                0 => self.run::<0, _>(r, bp),
+                1 => self.run::<1, _>(r, bp),
+                _ => {}
+            },
+        }
+    }
+    /// Una pasada: 0 propagación, 1 refinamiento, 2 limpieza.
+    #[inline(always)]
+    fn run<const P: usize, C: Coin>(&mut self, m: &mut C, bp: u32) {
         let one = 1u32 << bp;
-        for y0 in (0..self.h).step_by(4) {
-            let y1 = (y0 + 4).min(self.h);
+        let mut cx = self.cx;
+        let zc = &ZC[self.kind];
+        for s in 0..self.h.div_ceil(4) {
+            let y0 = s * 4;
+            let rows = (self.h - y0).min(4);
             for x in 0..self.w {
-                let mut y = y0;
-                if kind == 2 && y1 - y0 == 4 {
-                    // Columna completa sin contexto: codificación por carreras.
-                    let clean = (y0..y1).all(|y| {
-                        let p = (y + 1) * self.st + x + 1;
-                        self.f[p] & (SIG | VIS) == 0 && self.zc(p, self.causal && y == y1 - 1) == 0
-                    });
-                    if clean {
-                        let Bits::Mq(m) = b else { return };
-                        if m.bit(&mut self.cx[17]) == 0 {
+                let q = (s + 1) * self.st + (x + 1) * 4;
+                let c: [u16; 4] = self.f[q..q + 4].try_into().unwrap();
+                let or = c[0] | c[1] | c[2] | c[3];
+                let mut j = 0;
+                match P {
+                    0 if or & NEAR == 0 => continue,
+                    1 if or & SIG == 0 => continue,
+                    2 if or & (NEAR | SIG | VIS) == 0 && rows == 4 => {
+                        // Columna completa sin contexto: codificación por carreras.
+                        if m.next(&mut cx[17]) == 0 {
                             continue;
                         }
-                        let k = m.bit(&mut self.cx[18]) << 1 | m.bit(&mut self.cx[18]);
-                        y += k as usize;
-                        let p = (y + 1) * self.st + x + 1;
-                        self.sign(b, p, self.causal && y == y1 - 1);
-                        self.v[y * self.w + x] |= one;
-                        y += 1;
+                        j = (m.next(&mut cx[18]) << 1) as usize;
+                        j |= m.next(&mut cx[18]) as usize;
+                        self.sign(m, &mut cx, q + j, j, (y0 + j) * self.w + x, one);
+                        j += 1;
                     }
+                    _ => {}
                 }
-                while y < y1 {
-                    let p = (y + 1) * self.st + x + 1;
-                    let last = self.causal && y == y0 + 3;
+                while j < rows {
+                    let p = q + j;
                     let f = self.f[p];
-                    match kind {
+                    let i = (y0 + j) * self.w + x;
+                    match P {
                         0 => {
-                            if f & SIG == 0 {
-                                let c = self.zc(p, last);
-                                if c > 0 {
-                                    let d = match b {
-                                        Bits::Mq(m) => m.bit(&mut self.cx[c]),
-                                        Bits::Raw(r) => r.bit(),
-                                    };
-                                    if d == 1 {
-                                        self.sign(b, p, last);
-                                        self.v[y * self.w + x] |= one;
-                                    }
-                                    self.f[p] |= VIS;
+                            if f & SIG == 0 && f & NEAR != 0 {
+                                if m.next(&mut cx[zc[(f & NEAR) as usize] as usize]) == 1 {
+                                    self.sign(m, &mut cx, p, j, i, one);
                                 }
+                                self.f[p] |= VIS;
                             }
                         }
                         1 => {
                             if f & (SIG | VIS) == SIG {
-                                let c = if f & REF != 0 {
-                                    16
-                                } else {
-                                    let n = self.nb(p, last);
-                                    if n.0 + n.1 + n.2 > 0 { 15 } else { 14 }
-                                };
-                                let d = match b {
-                                    Bits::Mq(m) => m.bit(&mut self.cx[c]),
-                                    Bits::Raw(r) => r.bit(),
-                                };
-                                self.v[y * self.w + x] |= d << bp;
+                                let k = if f & REF != 0 { 16 } else { 14 + (f & NEAR != 0) as usize };
+                                self.v[i] |= m.next(&mut cx[k]) << bp;
                                 self.f[p] |= REF;
                             }
                         }
                         _ => {
-                            if f & (SIG | VIS) == 0 {
-                                let c = self.zc(p, last);
-                                let Bits::Mq(m) = b else { return };
-                                if m.bit(&mut self.cx[c]) == 1 {
-                                    self.sign(b, p, last);
-                                    self.v[y * self.w + x] |= one;
-                                }
+                            if f & (SIG | VIS) == 0 && m.next(&mut cx[zc[(f & NEAR) as usize] as usize]) == 1 {
+                                self.sign(m, &mut cx, p, j, i, one);
                             }
                         }
                     }
-                    y += 1;
+                    j += 1;
+                }
+                if P == 2 {
+                    self.f[q..q + 4].iter_mut().for_each(|f| *f &= !VIS);
                 }
             }
         }
-        if kind == 2 {
-            self.f.iter_mut().for_each(|f| *f &= !VIS);
-        }
+        self.cx = cx;
     }
 }
 
-fn block(bl: &Block, b: &[u8], band: &Band, cod: &Cod, out: &mut [f32], ow: usize) {
+/// Coeficientes de un bloque, por filas. Vacío si no trae datos.
+fn block(bl: &Block, b: &[u8], band: &Band, cod: &Cod) -> Vec<f32> {
     let (w, h) = (bl.x1 - bl.x0, bl.y1 - bl.y0);
     let planes = band.mb - bl.zbp;
     if bl.segs.is_empty() || planes <= 0 || planes > 31 {
-        return;
+        return vec![];
     }
-    let mut t = T1 { w, h, st: w + 2, f: vec![0; (w + 2) * (h + 2)], v: vec![0; w * h], cx: [0; 19], kind: band.kind, causal: cod.style & 8 != 0 };
-    t.reset();
+    let mut t = T1::new(w, h, band.kind, cod.style & 8 != 0);
     let mut bp = planes - 1;
     let mut pass = 0usize;
     let mut i = 0;
@@ -829,16 +906,13 @@ fn block(bl: &Block, b: &[u8], band: &Band, cod: &Cod, out: &mut [f32], ow: usiz
     // Punto medio del intervalo de incertidumbre.
     let low = bp + 1;
     let half = if low > 0 { (1u32 << low) as f32 / 2. } else if cod.rev { 0. } else { 0.5 };
-    for y in 0..h {
-        let o = &mut out[(bl.y0 - band.y0 + y) * ow + bl.x0 - band.x0..][..w];
-        for x in 0..w {
-            let v = t.v[y * w + x];
-            if v != 0 {
-                let m = (v as f32 + half) * band.step;
-                o[x] = if t.f[(y + 1) * t.st + x + 1] & NEG != 0 { -m } else { m };
-            }
-        }
-    }
+    t.v.iter()
+        .map(|v| {
+            let a = v & !NEG;
+            let m = (a as f32 + half) * band.step;
+            if a == 0 { 0. } else if v & NEG != 0 { -m } else { m }
+        })
+        .collect()
 }
 
 fn lift(a: &mut [f32], n: usize, m: usize, par: usize, f: impl Fn(&mut f32, f32, f32)) {
@@ -897,15 +971,40 @@ fn synth(a: &mut [f32], n: usize, m: usize, odd: usize, rev: bool) {
     lift(a, n, m, od, |v, x, y| *v += 1.586_134_3 * (x + y));
 }
 
-fn reconstruct(tc: &TileC, b: &[u8], red: usize) -> Vec<f32> {
-    let bands = |r: &Res| -> Vec<Vec<f32>> {
+/// Decodifica todos los bloques que hacen falta, repartidos entre hilos: son independientes.
+/// Devuelve por componente y en orden de recorrido.
+fn all_blocks(tcs: &[TileC], b: &[u8], red: usize) -> Vec<Vec<Vec<f32>>> {
+    let mut l = vec![];
+    for tc in tcs {
+        for bd in tc.res[..=tc.cod.levels - red].iter().flat_map(|r| &r.bands) {
+            l.extend(bd.precs.iter().flat_map(|p| &p.blocks).map(|bl| (bl, bd, &tc.cod)));
+        }
+    }
+    let bytes: usize = l.iter().flat_map(|x| &x.0.segs).map(|s| s.1 - s.0).sum();
+    let mut done = crate::par::map(l.len(), bytes > 20_000, |i| block(l[i].0, b, l[i].1, l[i].2)).into_iter();
+    tcs.iter()
+        .map(|tc| {
+            let n = tc.res[..=tc.cod.levels - red].iter().flat_map(|r| &r.bands).flat_map(|b| &b.precs).map(|p| p.blocks.len()).sum();
+            done.by_ref().take(n).collect()
+        })
+        .collect()
+}
+fn reconstruct(tc: &TileC, blocks: Vec<Vec<f32>>, red: usize) -> Vec<f32> {
+    let mut blocks = blocks.into_iter();
+    let mut bands = |r: &Res| -> Vec<Vec<f32>> {
         r.bands
             .iter()
             .map(|bd| {
                 let w = bd.x1.saturating_sub(bd.x0);
                 let mut o = vec![0f32; w * bd.y1.saturating_sub(bd.y0)];
                 for bl in bd.precs.iter().flat_map(|p| &p.blocks) {
-                    block(bl, b, bd, &tc.cod, &mut o, w);
+                    let d = blocks.next().unwrap_or_default();
+                    let bw = bl.x1 - bl.x0;
+                    if !d.is_empty() && bw > 0 {
+                        for (y, l) in d.chunks_exact(bw).enumerate() {
+                            o[(bl.y0 - bd.y0 + y) * w + bl.x0 - bd.x0..][..bw].copy_from_slice(l);
+                        }
+                    }
                 }
                 o
             })
