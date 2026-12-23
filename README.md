@@ -1,6 +1,6 @@
 # Colibrí
 
-Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 965 KB que funciona sin conexión y sin servidor.
+Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 980 KB que funciona sin conexión y sin servidor.
 
 ## Usarlo
 
@@ -44,6 +44,13 @@ De dónde sale la velocidad:
 - Las funciones PostScript se compilan a código de registros que evalúa 64 puntos a la vez.
 - Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
+
+## Novedades de la 1.2.1
+
+- Las imágenes de más de 536 millones de píxeles se dibujan también si llevan filtros PNG.
+- Los trazos de longitud cero con remate cuadrado ya no pintan nada, como manda la norma.
+- Los rellenos con muchísimas aristas que se solapan dentro de un píxel ya no salen más oscuros de la cuenta.
+- Las funciones PostScript con `and`, `or` y `xor` usan 32 bits cuando es demostrablemente exacto. Una con 100 000 rondas pasa de 83 s a 13 s en la versión nativa.
 
 ## Novedades de la 1.2.0
 
