@@ -77,6 +77,9 @@ impl Tris<'_> {
                 let u = (((b.0 .0 - fx) * (c.0 .1 - fy) - (c.0 .0 - fx) * (b.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
                 let v = (((c.0 .0 - fx) * (a.0 .1 - fy) - (a.0 .0 - fx) * (c.0 .1 - fy)) / ar).clamp(0., 1.) as f32;
                 let w = (1. - u - v).max(0.);
+                // Fuera del triángulo, en el solape, los pesos acotados pueden sumar más de uno.
+                let t = 1. / (u + v + w);
+                let (u, v, w) = (u * t, v * t, w * t);
                 let g = |i: usize| a.1[i] * u + b.1[i] * v + c.1[i] * w;
                 self.px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] =
                     if let Some(l) = self.lut { at(l, g(0) as f64) } else { pack(g(0).min(255.) as u32, g(1).min(255.) as u32, g(2).min(255.) as u32, 255) };
@@ -497,4 +500,23 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
             *p = if y >= region.y0 && y < region.y1 && x >= region.x0 && x < region.x1 { px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] } else { 0 };
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// En el solape de medio píxel el color no se sale del de los vértices.
+    #[test]
+    fn malla_lisa() {
+        let r = IRect::new(0, 0, 40, 40);
+        let mut px = vec![0; 1600];
+        let c = [100., 150., 200.];
+        // Triángulos menores que un píxel.
+        let v: Vec<V> = (0..60 * 60).map(|i| (((i % 60) as f64 * 0.7, (i / 60) as f64 * 0.7), c)).collect();
+        Tris { r, px: &mut px, lut: None }.grid(&v, 60);
+        for p in px {
+            let d = [0, 8, 16].map(|s| (p >> s & 255) as f32);
+            assert!(d.iter().zip(c).all(|(a, b)| (a - b).abs() <= 1.), "{d:?}");
+        }
+    }
 }
