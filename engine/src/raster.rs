@@ -510,10 +510,15 @@ pub struct Stroke {
 /// cortos que solo se ve su proporción.
 pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let sc = m.scale().max(1e-9);
+    // Los guiones se miden siempre en espacio de usuario, aunque el grosor vaya en píxeles.
+    let mut thin = None;
     {
         // Escala muy desigual y línea fina: trazar en píxeles con grosor uniforme.
         let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
-        if !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12 {
+        let uneven = !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12;
+        if uneven && st.dash.iter().any(|d| *d > 0.) {
+            thin = Some((st.width * sc).max(1.) / 2.);
+        } else if uneven {
             let mut q: Path = Vec::with_capacity(p.len());
             let t = |x: f64, y: f64| m.pt(x, y);
             for s in p {
@@ -534,8 +539,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             }
             let mut st = st.clone();
             st.width = (st.width * sc).max(1.);
-            st.dash.iter_mut().for_each(|d| *d *= sc);
-            st.phase *= sc;
+            st.dash.clear();
             return stroke(rs, &q, &Mat::ID, &st);
         }
     }
@@ -545,6 +549,11 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
     if !rs.exact {
         hw = hw.max(0.5 / smin);
+    }
+    // Lo más que el grosor se aparta del eje, en espacio de usuario.
+    let mut reach = hw;
+    if let Some(h) = thin {
+        (hw, reach) = (h / sc, h / sx.min(sy));
     }
     let tol = TOL / sx.max(sy);
     let dsum: f64 = st.dash.iter().sum();
@@ -563,11 +572,26 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     // Límites visibles en espacio de usuario para descartar guiones lejanos.
     let view = m.inv().map(|i| i.bbox([rs.r.x0 as f64, rs.r.y0 as f64, rs.r.x1 as f64, rs.r.y1 as f64]));
     let vis = view.map(|b| {
-        let e = hw * st.miter.max(2.);
+        let e = reach * st.miter.max(2.);
         [b[0] - e, b[1] - e, b[2] + e, b[3] + e]
     });
+    // Con grosor en píxeles, los puntos se llevan antes a ellos.
+    let mut dev: Vec<(f64, f64)> = vec![];
+    let e = thin.unwrap_or(0.) * st.miter.max(2.);
+    let dvis = Some([rs.r.x0 as f64 - e, rs.r.y0 as f64 - e, rs.r.x1 as f64 + e, rs.r.y1 as f64 + e]);
+    let mut outline = |rs: &mut Raster, p: &[(f64, f64)], closed: bool| match thin {
+        Some(h) => {
+            dev.clear();
+            dev.extend(p.iter().map(|p| m.pt(p.0, p.1)));
+            dev.dedup();
+            if dev.len() > 1 {
+                outline(rs, &dev, closed, &Mat::ID, st, h, TOL, &dvis);
+            }
+        }
+        None => outline(rs, p, closed, m, st, hw, tol, &vis),
+    };
     // Un subcamino, ya aplanado en espacio de usuario.
-    let one = |rs: &mut Raster, pts: &mut Vec<(f64, f64)>, closed: bool| {
+    let mut one = |rs: &mut Raster, pts: &mut Vec<(f64, f64)>, closed: bool| {
         if let Some(v) = &vis {
             // Entero fuera de la zona visible, con el grosor ya contado: ni se mira.
             let b = pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]);
@@ -585,12 +609,15 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             // Subtrazo degenerado: sólo se ve con remates redondos. Con remates cuadrados no hay
             // dirección que seguir y la norma (ISO 32000-1, 8.5.3.2) manda no pintar nada.
             if st.cap == 1 {
-                circle(rs, pts[0], hw, m, tol);
+                match thin {
+                    Some(h) => circle(rs, m.pt(pts[0].0, pts[0].1), h, &Mat::ID, TOL),
+                    None => circle(rs, pts[0], hw, m, tol),
+                }
             }
             return;
         }
         if !dashed {
-            outline(rs, pts, closed, m, st, hw, tol, &vis);
+            outline(rs, pts, closed);
             return;
         }
         let nd = st.dash.len();
@@ -621,11 +648,11 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 continue;
             }
             let (from, to) = view.filter(|_| len > tot * 4.).map_or((0., len), |v| {
-                let e = if st.cap > 0 { hw } else { 0. };
+                let e = if st.cap > 0 { reach } else { 0. };
                 let c = [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])].map(|p| (p.0 - a.0) * ux + (p.1 - a.1) * uy);
                 let (lo, hi) = c.iter().fold((f64::MAX, f64::MIN), |r, t| (r.0.min(*t), r.1.max(*t)));
                 let far = [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])].map(|p| (p.1 - a.1) * ux - (p.0 - a.0) * uy);
-                if far.iter().all(|d| *d > hw) || far.iter().all(|d| *d < -hw) { (len, len) } else { ((lo - e).max(0.), (hi + e).min(len)) }
+                if far.iter().all(|d| *d > reach) || far.iter().all(|d| *d < -reach) { (len, len) } else { ((lo - e).max(0.), (hi + e).min(len)) }
             });
             let at = |pos: f64| (a.0 + (b.0 - a.0) * pos / len, a.1 + (b.1 - a.1) * pos / len);
             let jump = |pos: &mut f64, until: f64, seg: &mut Vec<(f64, f64)>, on: bool| {
@@ -651,7 +678,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 if on {
                     seg.push(q);
                     if seg.len() > 1 {
-                        outline(rs, &seg, false, m, st, hw, tol, &vis);
+                        outline(rs, &seg, false);
                     }
                     seg.clear();
                 } else {
@@ -673,7 +700,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             }
         }
         if on && seg.len() > 1 {
-            outline(rs, &seg, false, m, st, hw, tol, &vis);
+            outline(rs, &seg, false);
         }
     };
     let mut cur = std::mem::take(&mut rs.line_pts);
@@ -856,6 +883,29 @@ mod tests {
                 rs.sweep(false, &mut s);
                 assert!((s.0 - want).abs() < 3., "remate {cap}: {}", s.0);
             }
+        }
+    }
+    /// Los guiones miden lo que dice la norma aunque la matriz escale distinto en cada eje.
+    #[test]
+    fn guiones_con_escala_desigual() {
+        struct Row(i32, Vec<u8>);
+        impl Sink for Row {
+            fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+                if y == self.0 {
+                    self.1[x0 as usize..x1 as usize].fill(a);
+                }
+            }
+        }
+        for w in [0.1, 8.] {
+            // Diez por uno: guiones y huecos de 2 unidades son 20 píxeles en horizontal.
+            let mut rs = Raster::new();
+            rs.begin(IRect::new(0, 0, 100, 20));
+            let m = Mat([10., 0., 0., 1., 0., 0.]);
+            stroke(&mut rs, &[Seg::M(0., 10.5), Seg::L(10., 10.5)], &m, &Stroke { width: w, cap: 0, join: 0, miter: 10., dash: vec![2.], phase: 1. });
+            let mut r = Row(10, vec![0; 100]);
+            rs.sweep(false, &mut r);
+            let want: Vec<bool> = (0..100).map(|x| (x + 10) / 20 % 2 == 0).collect();
+            assert!(r.1.iter().map(|a| *a > 127).eq(want), "grosor {w}: {:?}", r.1);
         }
     }
 }
