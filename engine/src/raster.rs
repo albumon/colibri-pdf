@@ -448,12 +448,10 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         let single = pts.len() == 1 || pts.iter().all(|q| *q == pts[0]);
         pts.dedup();
         if single {
-            // Subtrazo degenerado: sólo se ve con remates redondos o cuadrados.
+            // Subtrazo degenerado: sólo se ve con remates redondos. Con remates cuadrados no hay
+            // dirección que seguir y la norma (ISO 32000-1, 8.5.3.2) manda no pintar nada.
             if st.cap == 1 {
                 rs.poly(&circle(pts[0], hw, m, tol));
-            } else if st.cap == 2 {
-                let (x, y) = pts[0];
-                rs.poly(&[(x - hw, y - hw), (x + hw, y - hw), (x + hw, y + hw), (x - hw, y + hw)].map(|q| m.pt(q.0, q.1)));
             }
             return;
         }
@@ -689,6 +687,31 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
                 })
                 .collect();
             rs.poly(&v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Trazos de longitud cero: un disco con remates redondos y nada con los demás.
+    #[test]
+    fn trazo_de_longitud_cero() {
+        struct Sum(f64);
+        impl Sink for Sum {
+            fn span(&mut self, _y: i32, x0: i32, x1: i32, a: u8) {
+                self.0 += (x1 - x0) as f64 * a as f64 / 255.;
+            }
+        }
+        for (cap, want) in [(0, 0.), (1, std::f64::consts::PI * 25.), (2, 0.)] {
+            for p in [vec![Seg::M(20., 20.), Seg::L(20., 20.)], vec![Seg::M(20., 20.), Seg::L(20., 20.), Seg::Z]] {
+                let mut rs = Raster::new();
+                rs.begin(IRect::new(0, 0, 40, 40));
+                stroke(&mut rs, &p, &Mat::ID, &Stroke { width: 10., cap, join: 0, miter: 10., dash: vec![], phase: 0. });
+                let mut s = Sum(0.);
+                rs.sweep(false, &mut s);
+                assert!((s.0 - want).abs() < 3., "remate {cap}: {}", s.0);
+            }
         }
     }
 }
