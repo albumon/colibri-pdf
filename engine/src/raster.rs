@@ -122,13 +122,30 @@ pub struct Raster {
     edges: u32,
     /// Grosor real, sin engordar a un píxel las líneas finas: para lo que luego se va a reducir.
     pub exact: bool,
+    /// Aristas apartadas para `dense`, cuando la hay.
+    far: Vec<Edge>,
+    dense: bool,
 }
+/// Arista recortada a la altura del lienzo, de arriba abajo.
+#[derive(Clone, Copy)]
+struct Edge {
+    x: f32,
+    dx: f32,
+    y0: f32,
+    y1: f32,
+    dir: i16,
+}
+/// Cruces por píxel, de media, a partir de los cuales un relleno se muestrea.
+const DENSE: f64 = 8.;
+/// Muestras por píxel del relleno denso: líneas y puntos por línea.
+const SY: usize = 8;
+const SX: usize = 32;
 
 const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false, far: vec![], dense: false }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -145,6 +162,8 @@ impl Raster {
         self.ymax = i32::MIN;
         self.any = false;
         self.edges = 0;
+        self.dense = false;
+        self.far.clear();
     }
     #[inline(always)]
     fn add(&mut self, row: usize, x: usize, v: f32) {
@@ -178,11 +197,15 @@ impl Raster {
             y1 = h;
         }
         self.any = true;
-        self.edges += 1;
         let ys = y0 as i32;
         let ye = (y1.ceil() as i32).min(self.r.h() as i32);
         self.ymin = self.ymin.min(ys);
         self.ymax = self.ymax.max(ye);
+        if self.dense {
+            self.far.push(Edge { x: x0 as f32, dx: dxdy as f32, y0: y0 as f32, y1: y1 as f32, dir: dir as i16 });
+            return;
+        }
+        self.edges += 1;
         let mut x = x0;
         for y in ys..ye {
             let ya = y0.max(y as f64);
@@ -225,7 +248,109 @@ impl Raster {
             }
         }
     }
+    /// ¿Tantas aristas que cada píxel lo cruzan muchas? La suma de áreas deja de valer: donde se
+    /// solapan trozos menores que un píxel, contaría dos veces lo mismo.
+    fn crowded(&self, p: &[Seg], m: &Mat) -> bool {
+        let (y0, y1) = (self.r.y0 as f64, self.r.y1 as f64);
+        let full = self.r.w() as f64 * (y1 - y0) * DENSE;
+        if self.any || (p.len() as f64) * 4. * (y1 - y0) < full {
+            return false;
+        }
+        let (mut n, mut c) = (0., 0.);
+        let clip = |y: f64| y.clamp(y0, y1);
+        for g in p {
+            let y = |x: f64, y: f64| clip(m.pt(x, y).1);
+            match *g {
+                Seg::M(a, b) => c = y(a, b),
+                Seg::L(a, b) | Seg::C(_, _, _, _, a, b) => {
+                    let d = y(a, b);
+                    n += (d - c).abs();
+                    c = d;
+                }
+                Seg::Z => {}
+                Seg::R(a, b, w, h) => {
+                    let q = corners(a, b, w, h).map(|p| y(p.0, p.1));
+                    n += (0..4).map(|i| (q[i] - q[(i + 1) % 4]).abs()).sum::<f64>();
+                    c = q[0];
+                }
+            }
+        }
+        n > full
+    }
+    /// Relleno denso: número de vueltas en una rejilla de puntos por píxel, fila a fila.
+    fn sweep_dense(&mut self, evenodd: bool, sink: &mut impl Sink) {
+        let w = self.r.w();
+        let st = w * SX + 1;
+        let mut far = std::mem::take(&mut self.far);
+        far.sort_unstable_by_key(|e| e.y0 as u32);
+        let mut acc = vec![0i16; st * SY];
+        let mut cov = vec![0u16; w];
+        let mut live: Vec<Edge> = vec![];
+        let mut next = 0;
+        for row in self.ymin..self.ymax {
+            while next < far.len() && far[next].y0 as i32 <= row {
+                live.push(far[next]);
+                next += 1;
+            }
+            live.retain(|e| e.y1 > row as f32);
+            if live.is_empty() {
+                continue;
+            }
+            // Por tandas de aristas y línea a línea: cada línea cabe en la caché cercana.
+            for live in live.chunks(1024) {
+                for (s, acc) in acc.chunks_exact_mut(st).enumerate() {
+                    let y = row as f32 + (s as f32 + 0.5) / SY as f32;
+                    // Cada línea va corrida una fracción distinta: afina los bordes verticales.
+                    let off = 1. - (s * 5 % SY) as f32 / SY as f32;
+                    for e in live {
+                        if e.y0 <= y && y < e.y1 {
+                            let x = (e.x + e.dx * (y - e.y0)) * SX as f32 + off;
+                            // Primera muestra a la derecha de la arista.
+                            let c = &mut acc[(x.max(0.) as u32 as usize).min(st - 1)];
+                            *c = c.wrapping_add(e.dir);
+                        }
+                    }
+                }
+            }
+            cov.fill(0);
+            for l in acc.chunks_exact_mut(st) {
+                let mut v = 0i16;
+                for (c, l) in cov.iter_mut().zip(l.chunks_exact_mut(SX)) {
+                    let mut k = 0;
+                    for a in l {
+                        v = v.wrapping_add(std::mem::take(a));
+                        k += if evenodd { v & 1 } else { (v != 0) as i16 };
+                    }
+                    *c += k as u16;
+                }
+                l[st - 1] = 0;
+            }
+            let yy = self.r.y0 + row;
+            let (mut x, mut lo, mut hi) = (0, i32::MAX, 0);
+            while x < w {
+                let k = cov[x];
+                let a = x;
+                while x < w && cov[x] == k {
+                    x += 1;
+                }
+                if k > 0 {
+                    let v = (k as usize * 255 + SX * SY / 2) / (SX * SY);
+                    lo = lo.min(a as i32);
+                    hi = x as i32;
+                    sink.span(yy, self.r.x0 + a as i32, self.r.x0 + x as i32, v as u8);
+                }
+            }
+            if hi > lo {
+                sink.row(yy, self.r.x0 + lo, self.r.x0 + hi);
+            }
+        }
+        far.clear();
+        self.far = far;
+        self.any = false;
+        self.dense = false;
+    }
     pub fn path(&mut self, p: &[Seg], m: &Mat) {
+        self.dense = self.crowded(p, m);
         let (mut s, mut c) = ((0., 0.), (0., 0.));
         for g in p {
             match *g {
@@ -292,6 +417,9 @@ impl Raster {
     pub fn sweep(&mut self, evenodd: bool, sink: &mut impl Sink) {
         if !self.any {
             return;
+        }
+        if self.dense {
+            return self.sweep_dense(evenodd, sink);
         }
         let w = self.r.w();
         let st = w + 2;
