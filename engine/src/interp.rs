@@ -316,6 +316,9 @@ impl Cell_ {
 #[derive(Default)]
 pub struct Caches {
     fonts: RefCell<HashMap<u32, Rc<Font>>>,
+    /// Fuentes escritas dentro de los recursos, sin número de objeto. Guardar el diccionario
+    /// impide que su dirección se reutilice.
+    inline: RefCell<HashMap<*const Dict, (Rc<Dict>, Rc<Font>)>>,
     glyphs: RefCell<HashMap<GKey, Rc<GlyphBm>>>,
     gbytes: Cell<usize>,
     images: RefCell<Vec<((u32, i32), Rc<Img>)>>,
@@ -1627,10 +1630,22 @@ impl<'a> Render<'a> {
         }
         let r = self.doc.resolve(o);
         let d = r.dict()?;
+        if id == 0 {
+            if let Some((_, f)) = self.c.inline.borrow().get(&Rc::as_ptr(d)) {
+                return Some(f.clone());
+            }
+        }
         self.c.next_id.set(self.c.next_id.get() + 1);
         let f = Rc::new(Font::load(self.doc, d, self.c.next_id.get()));
         if id > 0 {
             self.c.fonts.borrow_mut().insert(id, f.clone());
+        } else {
+            let mut m = self.c.inline.borrow_mut();
+            // Recursos releídos muchas veces dan direcciones nuevas: no acumular sin fin.
+            if m.len() >= 256 {
+                m.clear();
+            }
+            m.insert(Rc::as_ptr(d), (d.clone(), f.clone()));
         }
         Some(f)
     }
