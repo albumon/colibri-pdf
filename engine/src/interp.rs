@@ -1002,6 +1002,37 @@ impl<'a> Render<'a> {
         self.paint_cur(false, true);
         self.gs.sa = sa;
     }
+    /// Rellena y traza como un solo objeto (ISO 32000-1, 11.7.4.4): donde el trazo pisa el relleno
+    /// solo se ve el trazo, compuesto con lo que había antes de los dos.
+    fn fill_stroke(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
+        if !self.soft(true) || self.gs.clip.empty() || self.text.is_some() {
+            self.fill(p, m, evenodd);
+            return self.stroke(p, m);
+        }
+        // Por dónde pasa el trazo y qué hay debajo.
+        self.rs.begin(self.gs.clip);
+        let fade = (raster::stroke(&mut self.rs, p, m, &self.gs.line) * 255. + 0.5) as u8;
+        let mut sp = Spans { v: vec![], r: IRect::new(0, 0, 0, 0) };
+        self.rs.sweep(false, &mut sp);
+        let mut under: Vec<u32> = vec![];
+        sp.v.iter().for_each(|s| under.extend(self.layer.line(s.0, s.1, s.2)));
+        self.fill(p, m, evenodd);
+        let mut under = &under[..];
+        let mut cov = vec![];
+        for &(y, x0, x1, a) in &sp.v {
+            let (b, rest) = under.split_at((x1 - x0) as usize);
+            under = rest;
+            cov.clear();
+            cov.resize(b.len(), mul8(a, fade));
+            if let Some(m) = &self.gs.mask {
+                m.apply(y, x0, &mut cov);
+            }
+            for ((d, b), k) in self.layer.row(y, x0, x1).iter_mut().zip(b).zip(&cov) {
+                *d = if *k == 255 { *b } else { mul(*d, 255 - *k as u32) + mul(*b, *k as u32) };
+            }
+        }
+        self.stroke(p, m);
+    }
     fn full(&mut self) {
         let r = self.gs.clip;
         self.rs.begin(r);
@@ -1868,16 +1899,22 @@ impl<'a> Render<'a> {
         if p.is_empty() {
             return;
         }
-        if matches!(mode, 0 | 2 | 4 | 6) {
+        if matches!(mode, 0 | 4) {
             self.fill(p, m, false);
         }
         if matches!(mode, 1 | 2 | 5 | 6) {
             // El grosor está en unidades de usuario, el contorno en em.
             let k = m.scale() / self.gs.ctm.scale().max(1e-12);
-            let old = self.gs.line.clone();
-            self.gs.line.width /= k.max(1e-12);
-            self.gs.line.dash.iter_mut().for_each(|d| *d /= k.max(1e-12));
-            self.stroke(p, m);
+            let mut line = self.gs.line.clone();
+            line.width /= k.max(1e-12);
+            line.dash.iter_mut().for_each(|d| *d /= k.max(1e-12));
+            line.phase /= k.max(1e-12);
+            let old = std::mem::replace(&mut self.gs.line, line);
+            if matches!(mode, 2 | 6) {
+                self.fill_stroke(p, m, false);
+            } else {
+                self.stroke(p, m);
+            }
             self.gs.line = old;
         }
         if mode >= 4 {
@@ -2240,11 +2277,12 @@ impl<'a> Render<'a> {
                     }
                     let m = self.gs.ctm;
                     if vis && !path.is_empty() {
-                        if matches!(op[0], b'f' | b'F' | b'B' | b'b') {
-                            self.element(self.soft(false), |x| x.fill(&path, &m, op.last() == Some(&b'*')));
-                        }
-                        if matches!(op[0], b'S' | b's' | b'B' | b'b') {
-                            self.element(self.soft(true), |x| x.stroke(&path, &m));
+                        let eo = op.last() == Some(&b'*');
+                        match op[0] {
+                            b'f' | b'F' => self.element(self.soft(false), |x| x.fill(&path, &m, eo)),
+                            b'S' | b's' => self.element(self.soft(true), |x| x.stroke(&path, &m)),
+                            b'B' | b'b' => self.element(self.soft(false) || self.soft(true), |x| x.fill_stroke(&path, &m, eo)),
+                            _ => {}
                         }
                     }
                     if let Some(eo) = wclip.take() {
