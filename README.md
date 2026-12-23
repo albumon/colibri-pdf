@@ -1,6 +1,6 @@
 # Colibrí
 
-Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 950 KB que funciona sin conexión y sin servidor.
+Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 965 KB que funciona sin conexión y sin servidor.
 
 ## Usarlo
 
@@ -45,7 +45,17 @@ De dónde sale la velocidad:
 - Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
 
+## Novedades de la 1.2.0
+
+- JPEG 2000 más rápido: entre 3,7 y 5 veces en la versión nativa, que reparte los bloques entre hilos, y entre 1,2 y 1,8 en el navegador.
+- La primera búsqueda en un documento largo tarda poco más de la mitad: 10 000 páginas pasan de unos 3 s a menos de 2 s.
+- Las funciones PostScript con aritmética entera usan 32 bits cuando es demostrablemente exacto. Las muy pesadas tardan alrededor de la mitad.
+- Las páginas con muchísimo contenido se leen una sola vez y se reparten entre los hilos (solo en la versión nativa).
+- Un diccionario de patrones JBIG2 dañado ya no puede reservar memoria sin límite.
+
 ## Mediciones
+
+Las tablas de este apartado y del siguiente son de la versión 1.1.0.
 
 Página 1 de cada PDF del corpus de pruebas de pdf.js, a 1,5×, en una máquina virtual de 4 núcleos. Mejor de 2 repeticiones (3 en el navegador). Tiempo de abrir más pintar.
 
@@ -94,7 +104,7 @@ Fidelidad frente a PDFium en 1103 archivos (diferencia media por canal, de 0 a 2
 
 - Editar, firmar, rellenar formularios o ejecutar JavaScript de los PDF.
 - Reconocer texto en documentos escaneados.
-- JPEG 2000 funciona, pero tarda entre dos y tres veces más que en PDFium.
+- JPEG 2000 funciona, pero en el navegador tarda entre dos y tres veces más que PDFium nativo.
 - Faltan las tablas de codificación asiáticas antiguas que no son Unicode cuando el PDF no incrusta la tipografía, y el filtro Brotli de PDF 2.0.
 - La herramienta de terminal no dibuja letras chinas, japonesas o cirílicas que el PDF no incruste. En el navegador sí se ven.
 
