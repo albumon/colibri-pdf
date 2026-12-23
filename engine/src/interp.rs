@@ -333,7 +333,7 @@ const IMG_CACHE: usize = 96 << 20;
 
 /// Carácter extraído, en puntos de página ya rotada (origen arriba a la izquierda).
 pub struct TextChar {
-    pub s: String,
+    pub s: Rc<crate::text::Letter>,
     pub x: f32,
     pub y: f32,
     /// Vector de avance.
@@ -603,6 +603,10 @@ pub fn render(doc: &Doc, c: &Caches, page: usize, scale: f64, r: IRect, night_mo
     Some(x.layer)
 }
 /// Extrae el texto de la página sin pintar nada.
+/// Hipotenusa sin raíz cuando un cateto es cero, que es lo normal en texto sin girar.
+fn slant(x: f64, y: f64) -> f64 {
+    if x == 0. { y.abs() } else { x.hypot(y) }
+}
 pub fn text(doc: &Doc, c: &Caches, page: usize) -> Option<Vec<TextChar>> {
     let p = doc.page(page)?;
     let (m, w, h) = page_matrix(p.crop, p.rotate, p.unit);
@@ -1618,13 +1622,13 @@ impl<'a> Render<'a> {
     }
     #[allow(clippy::too_many_arguments)]
     fn record(&mut self, f: &Font, c: &Char, m: &Mat, tm: &Mat, ctm: &Mat, size: f64, tz: f64) {
-        let Some(s) = f.unicode(c) else { return };
+        let Some(s) = f.letter(c) else { return };
         let t = tm.then(ctm).0;
         let (dx, dy) = if f.vertical { (t[2] * c.w * size, t[3] * c.w * size) } else { (t[0] * c.w * size * tz, t[1] * c.w * size * tz) };
         let h = match &f.type3 {
             // En Type 3 el cuerpo depende de la matriz de la fuente.
-            Some(t3) => m.0[2].hypot(m.0[3]) * (t3.matrix.0[3].abs() * 1000.).clamp(0.2, 20.).min(1.),
-            None => m.0[2].hypot(m.0[3]),
+            Some(t3) => slant(m.0[2], m.0[3]) * (t3.matrix.0[3].abs() * 1000.).clamp(0.2, 20.).min(1.),
+            None => slant(m.0[2], m.0[3]),
         };
         let (x, y) = (m.0[4], m.0[5]);
         let r = self.gs.clip;

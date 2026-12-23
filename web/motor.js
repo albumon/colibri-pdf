@@ -56,6 +56,7 @@ const textos = new Map();
 const SIN = /[\u0300-\u036f]/g;
 /** Aplana los tramos en una cadena buscable; con `mapa` guarda de dónde sale cada letra. */
 function plano(runs, mapa) {
+  if (!mapa) return corrido(runs);
   let s = '';
   const pon = (t, r, i) => { s += t; if (mapa) for (let k = 0; k < t.length; k++) mapa.push(r, i); };
   runs.forEach((run, r) => {
@@ -68,6 +69,28 @@ function plano(runs, mapa) {
     for (let i = 0; i < run.t.length; i++) pon(norma(run.t[i]), r, i);
   });
   return s;
+}
+/** Lo mismo que `plano` sin mapa, pero tramo a tramo. */
+const ASCII = /^[\x00-\x7f]*$/, RARA = /[^\x00-\x7f]/g, LETRA = /^\p{L}/u;
+function corrido(runs) {
+  const o = [];
+  let fin = '', antes = '';
+  for (let r = 0; r < runs.length; r++) {
+    const { t, c } = runs[r];
+    if (r) {
+      if (!c && fin === '-' && LETRA.test(t) && LETRA.test(antes)) {
+        const k = o.length - 1;
+        o[k] = o[k].slice(0, -1);
+      } else if (fin !== ' ') o.push(' ');
+    }
+    // `norma` ya deja en minúscula lo que no es ASCII, unidad a unidad como `plano`.
+    const n = ASCII.test(t) ? t.toLowerCase() : t.replace(RARA, norma).replace(/[A-Z]+/g, x => x.toLowerCase());
+    if (!n) { const s = o.join(''); o.length = 0; o.push(s); fin = s.at(-1) ?? ''; antes = s.at(-2) ?? ''; continue; }
+    o.push(n);
+    fin = n.at(-1);
+    antes = n.length > 1 ? n.at(-2) : (o.length > 1 ? o.at(-2).at(-1) ?? '' : '');
+  }
+  return o.join('');
 }
 // Letra a letra, recordando las que no son ASCII: `normalize` es lento y se repiten mucho.
 const vistas = new Map();
