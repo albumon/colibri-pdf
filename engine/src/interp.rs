@@ -4,7 +4,7 @@ use crate::doc::{norm, Doc};
 use crate::font::{Char, Font, Glyph};
 use crate::image::{self, bilinear, mix, mul, pack, Img};
 use crate::obj::*;
-use crate::pipe::Reader;
+use crate::pipe::{Mark, Memo, Reader};
 use crate::raster::{self, IRect, Mat, Path, Raster, Seg, Sink, Stroke};
 use crate::shade::{self, night};
 use std::cell::{Cell, RefCell};
@@ -382,14 +382,14 @@ pub struct Render<'a> {
 /// De dónde salen las órdenes de un contenido.
 enum Ops<'a> {
     Text(Lexer<'a>),
-    Pipe(Reader),
+    Pipe(Reader, Memo),
 }
 impl Ops<'_> {
     #[inline]
     fn obj(&mut self) -> Option<Obj> {
         match self {
             Ops::Text(l) => l.obj(),
-            Ops::Pipe(r) => r.obj(),
+            Ops::Pipe(r, memo) => r.obj(memo),
         }
     }
 }
@@ -766,7 +766,7 @@ impl<'a> Render<'a> {
         let iso = self.text.is_none() && !self.doc.get(d, "Group").is_null() && res.as_deref().is_some_and(|r| self.has_blend(r));
         let paper = iso.then(|| std::mem::replace(&mut self.layer, Layer::new(init.clip, 0)));
         match pipe {
-            Some(p) => self.run_from(Ops::Pipe(p), res.as_deref()),
+            Some(p) => self.run_from(Ops::Pipe(p, Memo::default()), res.as_deref()),
             None => self.run(&content, res.as_deref()),
         }
         self.stack.clear();
@@ -962,6 +962,22 @@ impl<'a> Render<'a> {
         self.has_blend(res)
             || any(&g, &|d| ["ca", "CA"].iter().any(|k| self.doc.get(d, k).num().is_some_and(|v| v < 1.)) || self.doc.get(d, "SMask").dict().is_some())
             || any(&x, &|d| ["SMask", "Group"].iter().any(|k| !self.doc.get(d, k).is_null()))
+    }
+    /// ¿Queda fuera del recorte un relleno con esta caja? Con holgura, por lo que se ensanchan los finos.
+    fn beyond(&self, b: [f64; 4]) -> bool {
+        let (b, c) = (self.gs.ctm.bbox(b), self.gs.clip);
+        c.empty() || b[2] < c.x0 as f64 - 2. || b[0] > c.x1 as f64 + 2. || b[3] < c.y0 as f64 - 2. || b[1] > c.y1 as f64 + 2.
+    }
+    /// ¿Queda por completo encima o debajo del recorte el renglón horizontal que empieza en `tm`?
+    fn beyond_line(&self, tm: &Mat) -> bool {
+        let g = &self.gs;
+        if g.mode >= 4 || g.font.as_ref().is_none_or(|f| f.vertical || f.type3.is_some()) {
+            return false;
+        }
+        let m = Mat([g.size * g.tz, 0., 0., g.size, 0., g.rise]).then(tm).then(&g.ctm);
+        let ext = m.0[0].hypot(m.0[1]).max(m.0[2].hypot(m.0[3])) * 2.5;
+        let (y, r) = (m.0[5], g.clip);
+        m.0[1] == 0. && (y + ext < r.y0 as f64 || y - ext > r.y1 as f64)
     }
     fn fill(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
         if self.gs.clip.empty() {
@@ -1770,18 +1786,13 @@ impl<'a> Render<'a> {
         let ctm = self.gs.ctm;
         let vis = self.hidden == 0;
         let f = font.clone();
-        if self.text.is_none() && self.gs.mode < 4 && !f.vertical && f.type3.is_none() {
-            // Renglón horizontal por completo encima o debajo del recorte: solo avanza.
-            let m = Mat([size * tz, 0., 0., size, 0., rise]).then(tm).then(&ctm);
-            let ext = m.0[0].hypot(m.0[1]).max(m.0[2].hypot(m.0[3])) * 2.5;
-            let (y, r) = (m.0[5], self.gs.clip);
-            if m.0[1] == 0. && (y + ext < r.y0 as f64 || y - ext > r.y1 as f64) {
-                font.chars(s, |c| {
-                    let adv = (c.w * size + tc + if c.space { tw } else { 0. }) * tz;
-                    *tm = Mat([1., 0., 0., 1., adv, 0.]).then(tm);
-                });
-                return;
-            }
+        if self.text.is_none() && self.beyond_line(tm) {
+            // Solo avanza.
+            font.chars(s, |c| {
+                let adv = (c.w * size + tc + if c.space { tw } else { 0. }) * tz;
+                *tm = Mat([1., 0., 0., 1., adv, 0.]).then(tm);
+            });
+            return;
         }
         font.chars(s, |c| {
             let adv = if f.vertical { c.w * size + tc + if c.space { tw } else { 0. } } else { (c.w * size + tc + if c.space { tw } else { 0. }) * tz };
@@ -2160,7 +2171,20 @@ impl<'a> Render<'a> {
         let mut mc: Vec<bool> = vec![];
         let hid0 = self.hidden;
         let texting = self.text.is_some();
-        while let Some(o) = l.obj() {
+        loop {
+            // Lo que se sabe de antemano que cae fuera del recorte se salta sin leerlo.
+            if let Ops::Pipe(r, _) = &mut l {
+                if let Some(k) = r.mark() {
+                    let out = st.is_empty() && match k {
+                        Mark::Fill(b) => path.is_empty() && self.beyond(b),
+                        Mark::Show(m, rel) => self.text.is_none() && self.beyond_line(&if rel { Mat(m).then(&tlm) } else { Mat(m) }),
+                    };
+                    if out {
+                        r.skip();
+                    }
+                }
+            }
+            let Some(o) = l.obj() else { break };
             let Some(op) = o.op() else {
                 if st.len() < 4096 {
                     st.push(o);
