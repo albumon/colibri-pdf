@@ -65,6 +65,12 @@ pub enum Seg {
     L(f64, f64),
     C(f64, f64, f64, f64, f64, f64),
     Z,
+    /// Rectángulo cerrado (x, y, ancho, alto): lo mismo que M, tres L y Z en un quinto del espacio.
+    R(f64, f64, f64, f64),
+}
+/// Esquinas en el orden de la orden `re`.
+pub fn corners(x: f64, y: f64, w: f64, h: f64) -> [(f64, f64); 4] {
+    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
 }
 pub type Path = Vec<Seg>;
 
@@ -252,6 +258,15 @@ impl Raster {
                     self.line(c.0, c.1, s.0, s.1);
                     c = s;
                 }
+                Seg::R(x, y, w, h) => {
+                    self.line(c.0, c.1, s.0, s.1);
+                    let q = corners(x, y, w, h).map(|p| m.pt(p.0, p.1));
+                    for i in 0..4 {
+                        let (a, b) = (q[i], q[(i + 1) % 4]);
+                        self.line(a.0, a.1, b.0, b.1);
+                    }
+                    (s, c) = (q[0], q[0]);
+                }
             }
         }
         self.line(c.0, c.1, s.0, s.1);
@@ -365,15 +380,24 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         // Escala muy desigual y línea fina: trazar en píxeles con grosor uniforme.
         let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
         if !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12 {
-            let q: Path = p
-                .iter()
-                .map(|s| match *s {
-                    Seg::M(x, y) => { let p = m.pt(x, y); Seg::M(p.0, p.1) }
-                    Seg::L(x, y) => { let p = m.pt(x, y); Seg::L(p.0, p.1) }
-                    Seg::C(a, b, c, d, e, f) => { let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f)); Seg::C(p.0, p.1, q.0, q.1, r.0, r.1) }
-                    Seg::Z => Seg::Z,
-                })
-                .collect();
+            let mut q: Path = Vec::with_capacity(p.len());
+            let t = |x: f64, y: f64| m.pt(x, y);
+            for s in p {
+                match *s {
+                    Seg::M(x, y) => { let p = t(x, y); q.push(Seg::M(p.0, p.1)) }
+                    Seg::L(x, y) => { let p = t(x, y); q.push(Seg::L(p.0, p.1)) }
+                    Seg::C(a, b, c, d, e, f) => { let (p, r, s) = (t(a, b), t(c, d), t(e, f)); q.push(Seg::C(p.0, p.1, r.0, r.1, s.0, s.1)) }
+                    Seg::Z => q.push(Seg::Z),
+                    Seg::R(x, y, w, h) => {
+                        // Transformado puede dejar de ser un rectángulo: se escribe por esquinas.
+                        for (i, c) in corners(x, y, w, h).iter().enumerate() {
+                            let p = t(c.0, c.1);
+                            q.push(if i == 0 { Seg::M(p.0, p.1) } else { Seg::L(p.0, p.1) });
+                        }
+                        q.push(Seg::Z);
+                    }
+                }
+            }
             let mut st = st.clone();
             st.width = (st.width * sc).max(1.);
             st.dash.iter_mut().for_each(|d| *d *= sc);
@@ -389,44 +413,6 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         hw = hw.max(0.5 / smin);
     }
     let tol = TOL / sx.max(sy);
-    // 1. Aplanar en espacio de usuario.
-    let mut subs: Vec<(Vec<(f64, f64)>, bool)> = vec![];
-    let mut cur: Vec<(f64, f64)> = vec![];
-    let mut start = (0., 0.);
-    for g in p {
-        match *g {
-            Seg::M(x, y) => {
-                if cur.len() > 1 {
-                    subs.push((std::mem::take(&mut cur), false));
-                }
-                cur.clear();
-                start = (x, y);
-                cur.push(start);
-            }
-            Seg::L(x, y) => {
-                if cur.is_empty() {
-                    cur.push(start);
-                }
-                cur.push((x, y));
-            }
-            Seg::C(a, b, c, d, e, f) => {
-                if cur.is_empty() {
-                    cur.push(start);
-                }
-                let q = *cur.last().unwrap();
-                flatten(q, (a, b), (c, d), (e, f), tol, |x, y| cur.push((x, y)));
-            }
-            Seg::Z => {
-                if !cur.is_empty() {
-                    subs.push((std::mem::take(&mut cur), true));
-                }
-                cur.clear();
-            }
-        }
-    }
-    if cur.len() > 1 {
-        subs.push((cur, false));
-    }
     let dsum: f64 = st.dash.iter().sum();
     // Con remates mucho mayores que los huecos la línea es continua.
     let solid = st.cap > 0 && st.dash.iter().all(|d| *d < hw * 0.2);
@@ -446,7 +432,15 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         let e = hw * st.miter.max(2.);
         [b[0] - e, b[1] - e, b[2] + e, b[3] + e]
     });
-    for (mut pts, closed) in subs {
+    // Un subcamino, ya aplanado en espacio de usuario.
+    let one = |rs: &mut Raster, pts: &mut Vec<(f64, f64)>, closed: bool| {
+        if let Some(v) = &vis {
+            // Entero fuera de la zona visible, con el grosor ya contado: ni se mira.
+            let b = pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]);
+            if b[2] < v[0] || b[0] > v[2] || b[3] < v[1] || b[1] > v[3] {
+                return;
+            }
+        }
         if closed && pts.len() > 1 && pts[0] != pts[pts.len() - 1] {
             let f = pts[0];
             pts.push(f);
@@ -461,11 +455,11 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 let (x, y) = pts[0];
                 rs.poly(&[(x - hw, y - hw), (x + hw, y - hw), (x + hw, y + hw), (x - hw, y + hw)].map(|q| m.pt(q.0, q.1)));
             }
-            continue;
+            return;
         }
         if !dashed {
-            outline(rs, &pts, closed, m, st, hw, tol, &vis);
-            continue;
+            outline(rs, pts, closed, m, st, hw, tol, &vis);
+            return;
         }
         let nd = st.dash.len();
         let mut ph = st.phase.rem_euclid(dsum * if nd % 2 == 1 { 2. } else { 1. });
@@ -549,6 +543,52 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         if on && seg.len() > 1 {
             outline(rs, &seg, false, m, st, hw, tol, &vis);
         }
+    };
+    let mut cur: Vec<(f64, f64)> = vec![];
+    let mut start = (0., 0.);
+    for g in p {
+        match *g {
+            Seg::M(x, y) => {
+                if cur.len() > 1 {
+                    one(rs, &mut cur, false);
+                }
+                cur.clear();
+                start = (x, y);
+                cur.push(start);
+            }
+            Seg::L(x, y) => {
+                if cur.is_empty() {
+                    cur.push(start);
+                }
+                cur.push((x, y));
+            }
+            Seg::C(a, b, c, d, e, f) => {
+                if cur.is_empty() {
+                    cur.push(start);
+                }
+                let q = *cur.last().unwrap();
+                flatten(q, (a, b), (c, d), (e, f), tol, |x, y| cur.push((x, y)));
+            }
+            Seg::Z => {
+                if !cur.is_empty() {
+                    one(rs, &mut cur, true);
+                }
+                cur.clear();
+            }
+            Seg::R(x, y, w, h) => {
+                if cur.len() > 1 {
+                    one(rs, &mut cur, false);
+                }
+                cur.clear();
+                cur.extend(corners(x, y, w, h));
+                one(rs, &mut cur, true);
+                cur.clear();
+                start = (x, y);
+            }
+        }
+    }
+    if cur.len() > 1 {
+        one(rs, &mut cur, false);
     }
     fade
 }

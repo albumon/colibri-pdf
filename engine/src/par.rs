@@ -42,36 +42,49 @@ pub fn page(open: &(dyn Fn() -> Option<Doc> + Sync), doc: &Doc, c: &Caches, page
     if n < 2 || r.h() < 64 {
         return interp::render(doc, c, page, scale, r, night).map(|l| l.px);
     }
-    // Una franja por hilo: cada una vuelve a leer el contenido de la página, y eso manda.
+    // Una franja por hilo, y el contenido servido a todas por una cadena común.
     let step = r.h().div_ceil(n);
-    let mut px = vec![0u32; r.w() * r.h()];
-    let next = std::sync::Mutex::new(px.chunks_mut(step * r.w()).enumerate());
-    let bad = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..n {
-            let go = || {
-                let Some(d) = open() else {
-                    bad.fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                let c = Caches::default();
-                loop {
-                    let Some((i, out)) = next.lock().unwrap().next() else { break };
+    let bands = r.h().div_ceil(step);
+    for piped in [true, false] {
+        let mut px = vec![0u32; r.w() * r.h()];
+        let bad = AtomicUsize::new(0);
+        let (pipe, readers) = crate::pipe::Pipe::new(if piped { bands } else { 0 });
+        let mut readers = readers.into_iter();
+        std::thread::scope(|s| {
+            if piped {
+                let (tx, rx) = std::sync::mpsc::sync_channel(4);
+                s.spawn(move || {
+                    if let Some(d) = open() {
+                        crate::pipe::feed(&d, page, tx);
+                    }
+                });
+                s.spawn(|| pipe.split(rx));
+            }
+            for (i, out) in px.chunks_mut(step * r.w()).enumerate() {
+                let (reader, bad) = (readers.next(), &bad);
+                let go = move || {
                     let y = r.y0 + (i * step) as i32;
                     let b = IRect::new(r.x0, y, r.x1, y + (out.len() / r.w()) as i32);
-                    match interp::render(&d, &c, page, scale, b, night) {
+                    let l = open().and_then(|d| interp::render_from(&d, &Caches::default(), page, scale, b, night, reader));
+                    match l {
                         Some(l) => out.copy_from_slice(&l.px),
                         None => {
                             bad.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                };
+                // Pila amplia: el contenido anidado no debe agotar la de un hilo normal.
+                if std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, go).is_err() {
+                    bad.fetch_add(1, Ordering::Relaxed);
                 }
-            };
-            // Pila amplia: el contenido anidado no debe agotar la de un hilo normal.
-            let _ = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, go);
+            }
+        });
+        // Con imágenes en línea la cadena no sirve: se repite leyendo cada hilo el contenido.
+        if !piped || !pipe.unfit() {
+            return (bad.load(Ordering::Relaxed) == 0).then_some(px);
         }
-    });
-    (bad.load(Ordering::Relaxed) == 0).then_some(px)
+    }
+    None
 }
 /// Hilos que conviene usar: las páginas corrientes tardan menos que arrancarlos.
 #[cfg(not(target_arch = "wasm32"))]

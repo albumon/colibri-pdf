@@ -17,6 +17,7 @@ pub mod jpx;
 pub mod mq;
 pub mod obj;
 pub mod par;
+pub mod pipe;
 pub mod ps;
 pub mod raster;
 pub mod shade;

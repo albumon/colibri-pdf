@@ -179,6 +179,10 @@ impl<'a> Lexer<'a> {
         }
     }
     pub fn skip_ws(&mut self) {
+        // Lo normal es un solo separador.
+        while self.b.get(self.p).is_some_and(|c| *c == b' ' || *c == b'\n') {
+            self.p += 1;
+        }
         while let Some(c) = self.peek() {
             if is_ws(c) {
                 self.p += 1;
@@ -379,7 +383,61 @@ impl<'a> Lexer<'a> {
         }
         o.into()
     }
+    /// Números corrientes: un signo, hasta 15 cifras a cada lado del punto y algo detrás que los
+    /// cierre. Hace las mismas cuentas que `number`, así que da el mismo valor hasta el último bit.
+    #[inline]
+    fn quick(&mut self) -> Option<Obj> {
+        const TEN: [f64; 16] = [1., 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+        let b = self.b.get(self.p..)?;
+        let mut i = 0;
+        let neg = match b.first()? {
+            b'-' => {
+                i = 1;
+                true
+            }
+            b'+' => {
+                i = 1;
+                false
+            }
+            _ => false,
+        };
+        let digits = |i: &mut usize| -> Option<(u64, usize)> {
+            let (s, mut v) = (*i, 0u64);
+            loop {
+                let d = b.get(*i)?.wrapping_sub(b'0');
+                if d > 9 {
+                    let n = *i - s;
+                    return (n <= 15).then_some((v, n));
+                }
+                v = v.wrapping_mul(10).wrapping_add(d as u64);
+                *i += 1;
+            }
+        };
+        let (v, n) = digits(&mut i)?;
+        if b[i] == b'.' {
+            i += 1;
+            let (f, m) = digits(&mut i)?;
+            if matches!(b[i], b'.' | b'-') {
+                return None;
+            }
+            self.p += i;
+            let r = v as f64 + f as f64 / TEN[m];
+            return Some(Obj::Real(if neg { -r } else { r }));
+        }
+        // Un entero suelto puede empezar una referencia "n g R", salvo en el contenido de página.
+        if n == 0 || b[i] == b'-' || !self.content && !neg {
+            return None;
+        }
+        self.p += i;
+        Some(Obj::Int(if neg { -(v as i64) } else { v as i64 }))
+    }
     fn number(&mut self) -> Obj {
+        if let Some(o) = self.quick() {
+            return o;
+        }
+        self.number_slow()
+    }
+    fn number_slow(&mut self) -> Obj {
         let s = self.p;
         let mut neg = false;
         while let Some(c @ (b'+' | b'-')) = self.peek() {
@@ -543,5 +601,46 @@ impl<'a> Lexer<'a> {
             o.push(h * 16);
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numeros_rapidos_y_lentos_iguales() {
+        let mut s = 3u64;
+        let mut rnd = |n: u64| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) % n
+        };
+        let mut quick = 0;
+        for i in 0..300_000 {
+            let mut t = String::new();
+            for _ in 0..1 + rnd(if i % 9 == 0 { 24 } else { 9 }) {
+                t.push(match rnd(40) {
+                    0 => '-',
+                    1 => '+',
+                    2..=6 => '.',
+                    7 => 'e',
+                    _ => (b'0' + rnd(10) as u8) as char,
+                });
+            }
+            t.push_str([" ", "\n", "/", "]", "m", ""][rnd(6) as usize]);
+            for content in [true, false] {
+                let (mut a, mut b) = (Lexer::new(t.as_bytes(), 0), Lexer::new(t.as_bytes(), 0));
+                (a.content, b.content) = (content, content);
+                let Some(x) = a.quick() else { continue };
+                quick += 1;
+                let y = b.number_slow();
+                let same = match (&x, &y) {
+                    (Obj::Real(p), Obj::Real(q)) => p.to_bits() == q.to_bits(),
+                    (Obj::Int(p), Obj::Int(q)) => p == q,
+                    _ => false,
+                };
+                assert!(same && a.p == b.p, "{t:?}: {x:?} en {} y {y:?} en {}", a.p, b.p);
+            }
+        }
+        assert!(quick > 100_000);
     }
 }

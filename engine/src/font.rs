@@ -502,7 +502,8 @@ impl Font {
                             let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f));
                             Seg::C(p.0, p.1, q.0, q.1, r.0, r.1)
                         }
-                        Seg::Z => Seg::Z,
+                        // Los contornos de letra no llevan rectángulos.
+                        Seg::Z | Seg::R(..) => Seg::Z,
                     })
                     .collect(),
             )
