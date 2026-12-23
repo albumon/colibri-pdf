@@ -125,6 +125,12 @@ pub struct Raster {
     /// Aristas apartadas para `dense`, cuando la hay.
     far: Vec<Edge>,
     dense: bool,
+    /// Memoria que se reutiliza de un trazo a otro: hay planos con millones de ellos.
+    line_pts: Vec<(f64, f64)>,
+    poly_pts: Vec<(f64, f64)>,
+    /// Vértices del último círculo de remate, con radio 1, y la tolerancia relativa que los fijó.
+    unit: Vec<(f64, f64)>,
+    unit_tol: f64,
 }
 /// Arista recortada a la altura del lienzo, de arriba abajo.
 #[derive(Clone, Copy)]
@@ -145,7 +151,7 @@ const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false, far: vec![], dense: false }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false, far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -579,7 +585,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             // Subtrazo degenerado: sólo se ve con remates redondos. Con remates cuadrados no hay
             // dirección que seguir y la norma (ISO 32000-1, 8.5.3.2) manda no pintar nada.
             if st.cap == 1 {
-                rs.poly(&circle(pts[0], hw, m, tol));
+                circle(rs, pts[0], hw, m, tol);
             }
             return;
         }
@@ -670,7 +676,8 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             outline(rs, &seg, false, m, st, hw, tol, &vis);
         }
     };
-    let mut cur: Vec<(f64, f64)> = vec![];
+    let mut cur = std::mem::take(&mut rs.line_pts);
+    cur.clear();
     let mut start = (0., 0.);
     for g in p {
         match *g {
@@ -716,17 +723,23 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     if cur.len() > 1 {
         one(rs, &mut cur, false);
     }
+    rs.line_pts = cur;
     fade
 }
 
-fn circle(c: (f64, f64), r: f64, m: &Mat, tol: f64) -> Vec<(f64, f64)> {
-    let n = (std::f64::consts::PI / (1. - (tol / r).min(0.9)).acos()).ceil().clamp(6., 200.) as usize;
-    (0..n)
-        .map(|i| {
-            let (s, k) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
-            m.pt(c.0 + r * k, c.1 + r * s)
-        })
-        .collect()
+fn circle(rs: &mut Raster, c: (f64, f64), r: f64, m: &Mat, tol: f64) {
+    let t = tol / r;
+    if t != rs.unit_tol {
+        let n = (std::f64::consts::PI / (1. - t.min(0.9)).acos()).ceil().clamp(6., 200.) as usize;
+        rs.unit_tol = t;
+        rs.unit.clear();
+        rs.unit.extend((0..n).map(|i| (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos()));
+    }
+    let mut v = std::mem::take(&mut rs.poly_pts);
+    v.clear();
+    v.extend(rs.unit.iter().map(|(s, k)| m.pt(c.0 + r * k, c.1 + r * s)));
+    rs.poly(&v);
+    rs.poly_pts = v;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,12 +792,15 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
                 da += std::f64::consts::TAU;
             }
             let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().max(1.) as usize;
-            let mut v = vec![m.pt(c.0, c.1)];
+            let mut v = std::mem::take(&mut rs.poly_pts);
+            v.clear();
+            v.push(m.pt(c.0, c.1));
             for q in 0..=k {
                 let (s, co) = (a0 + da * q as f64 / k as f64).sin_cos();
                 v.push(m.pt(c.0 + hw * co, c.1 + hw * s));
             }
             rs.poly(&v);
+            rs.poly_pts = v;
             continue;
         }
         // 1/sen(θ/2) con θ el ángulo interior.
