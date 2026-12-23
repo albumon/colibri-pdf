@@ -8,9 +8,22 @@ const QE: [(u16, u8, u8, u8); 47] = [
     (0x02A1, 36, 33, 0), (0x0221, 37, 34, 0), (0x0141, 38, 35, 0), (0x0111, 39, 36, 0), (0x0085, 40, 37, 0), (0x0049, 41, 38, 0), (0x0025, 42, 39, 0),
     (0x0015, 43, 40, 0), (0x0009, 44, 41, 0), (0x0005, 45, 42, 0), (0x0001, 45, 43, 0), (0x5601, 46, 46, 0),
 ];
+/// Por contexto: probabilidad y contextos siguientes si sale el símbolo más o el menos probable.
+const NEXT: [u32; 128] = {
+    let mut t = [0u32; 128];
+    let mut i = 0;
+    while i < 94 {
+        let (qe, m, l, sw) = QE[i >> 1];
+        let s = (i & 1) as u32;
+        t[i] = qe as u32 | ((m as u32) << 1 | s) << 16 | ((l as u32) << 1 | (s ^ sw as u32)) << 24;
+        i += 1;
+    }
+    t
+};
 /// Contexto: índice << 1 | símbolo más probable.
 pub type Cx = u8;
 
+#[derive(Clone, Copy)]
 pub struct Mq<'a> {
     b: &'a [u8],
     p: usize,
@@ -49,17 +62,17 @@ impl<'a> Mq<'a> {
     }
     #[inline(always)]
     pub fn bit(&mut self, cx: &mut Cx) -> u32 {
-        let (qe, nmps, nlps, sw) = QE[(*cx >> 1) as usize];
-        let qe = qe as u32;
+        let t = NEXT[*cx as usize];
+        let qe = t & 0xffff;
         let mut d = (*cx & 1) as u32;
         self.a -= qe;
         if (self.c >> 16) < qe {
             // Intercambio LPS
             if self.a < qe {
-                *cx = nmps << 1 | d as u8;
+                *cx = (t >> 16) as u8;
             } else {
                 d ^= 1;
-                *cx = nlps << 1 | ((*cx & 1) ^ sw);
+                *cx = (t >> 24) as u8;
             }
             self.a = qe;
         } else {
@@ -69,21 +82,22 @@ impl<'a> Mq<'a> {
             }
             if self.a < qe {
                 d ^= 1;
-                *cx = nlps << 1 | ((*cx & 1) ^ sw);
+                *cx = (t >> 24) as u8;
             } else {
-                *cx = nmps << 1 | d as u8;
+                *cx = (t >> 16) as u8;
             }
         }
-        loop {
+        // Renormalizar de golpe, parando solo donde hace falta otro byte.
+        let mut n = self.a.leading_zeros() as i32 - 16;
+        while n > 0 {
             if self.ct == 0 {
                 self.bytein();
             }
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.a & 0x8000 != 0 {
-                break;
-            }
+            let k = n.min(self.ct);
+            self.a <<= k;
+            self.c <<= k;
+            self.ct -= k;
+            n -= k;
         }
         d
     }
