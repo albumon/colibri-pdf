@@ -189,14 +189,16 @@ impl TrueType {
     }
     pub fn glyph(&self, g: usize) -> Path {
         let mut o = vec![];
-        self.outline(g, [1. / self.upem, 0., 0., 1. / self.upem, 0., 0.], &mut o, 0);
+        self.outline(g, [1. / self.upem, 0., 0., 1. / self.upem, 0., 0.], &mut o, 0, &mut 4096);
         o
     }
-    fn outline(&self, g: usize, m: [f64; 6], o: &mut Path, depth: u32) {
+    /// `left`: piezas que quedan. Pocos niveles bastan para que se multipliquen sin fin.
+    fn outline(&self, g: usize, m: [f64; 6], o: &mut Path, depth: u32, left: &mut u32) {
         let (Some((loca, _)), Some((glyf, gl))) = (self.tab(b"loca"), self.tab(b"glyf")) else { return };
-        if g >= self.count || depth > 6 {
+        if g >= self.count || depth > 6 || *left == 0 {
             return;
         }
+        *left -= 1;
         let (a, b) = if self.long {
             (self.u32(loca + g * 4), self.u32(loca + g * 4 + 4))
         } else {
@@ -247,8 +249,8 @@ impl TrueType {
                     e.0,
                     e.1,
                 ];
-                self.outline(gi, n, o, depth + 1);
-                if fl & 0x20 == 0 || q >= end || o.len() > 100_000 {
+                self.outline(gi, n, o, depth + 1, left);
+                if fl & 0x20 == 0 || *left == 0 || q >= end || o.len() > 100_000 {
                     break;
                 }
             }

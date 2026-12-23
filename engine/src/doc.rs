@@ -589,8 +589,12 @@ impl Doc {
         if let Some(o) = self.cache.borrow().get(&n) {
             return o.clone();
         }
-        if self.loading.borrow().contains(&n) {
-            return Obj::Null;
+        {
+            // Ni un objeto dentro de sí mismo ni cadenas sin fin de unos que piden otros.
+            let l = self.loading.borrow();
+            if l.len() >= 100 || l.contains(&n) {
+                return Obj::Null;
+            }
         }
         self.loading.borrow_mut().push(n);
         let e = self.xref.borrow().get(n as usize).copied().unwrap_or(Ent::None);

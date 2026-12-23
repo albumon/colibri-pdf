@@ -546,6 +546,8 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     if !rs.exact {
         hw = hw.max(0.5 / smin);
     }
+    // Más allá de millones de píxeles solo se perderían decimales.
+    hw = hw.min(1e7 / sx.min(sy));
     let tol = TOL / sx.max(sy);
     let dsum: f64 = st.dash.iter().sum();
     // Con remates mucho mayores que los huecos la línea es continua.
@@ -791,7 +793,7 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
             } else if da < -std::f64::consts::PI {
                 da += std::f64::consts::TAU;
             }
-            let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().max(1.) as usize;
+            let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().clamp(1., 200.) as usize;
             let mut v = std::mem::take(&mut rs.poly_pts);
             v.clear();
             v.push(m.pt(c.0, c.1));
@@ -856,6 +858,25 @@ mod tests {
                 rs.sweep(false, &mut s);
                 assert!((s.0 - want).abs() < 3., "remate {cap}: {}", s.0);
             }
+        }
+    }
+    /// Con un grosor descomunal el arco de la unión redonda sigue teniendo pocos tramos.
+    #[test]
+    fn union_enorme() {
+        struct Sum(usize);
+        impl Sink for Sum {
+            fn span(&mut self, _y: i32, x0: i32, x1: i32, a: u8) {
+                self.0 += if a == 255 { (x1 - x0) as usize } else { 0 };
+            }
+        }
+        for w in [1e4, 1e24, 1e300] {
+            let mut rs = Raster::new();
+            rs.begin(IRect::new(0, 0, 40, 40));
+            let p = [Seg::M(10., 10.), Seg::L(30., 10.), Seg::L(30., 30.)];
+            stroke(&mut rs, &p, &Mat::ID, &Stroke { width: w, cap: 1, join: 1, miter: 10., dash: vec![], phase: 0. });
+            let mut s = Sum(0);
+            rs.sweep(false, &mut s);
+            assert!(s.0 == 1600, "{w}: {}", s.0);
         }
     }
 }
