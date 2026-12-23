@@ -13,6 +13,18 @@ pub const N: usize = 64;
 #[derive(Clone, Copy)]
 #[repr(align(64))]
 pub struct Lane(pub [f64; N]);
+impl Lane {
+    /// El mismo registro visto como N valores de 32 bits (usa la mitad del espacio).
+    #[inline(always)]
+    fn small(&self) -> &[f32; N] {
+        // Seguro: misma dirección, alineación de sobra y cualquier patrón de bits es un f32.
+        unsafe { &*(self as *const Lane as *const [f32; N]) }
+    }
+    #[inline(always)]
+    fn small_mut(&mut self) -> &mut [f32; N] {
+        unsafe { &mut *(self as *mut Lane as *mut [f32; N]) }
+    }
+}
 impl std::ops::Deref for Lane {
     type Target = [f64; N];
     #[inline(always)]
@@ -41,6 +53,10 @@ enum Op {
     If, Else,
     /// Mezclas: donde `b` es cierto (falso) toma `a`.
     Sel, SelNot,
+    /// Paso de 64 a 32 bits y vuelta, para enteros que caben exactos.
+    Narrow, Widen,
+    /// (a·b + k2 + c) mod k, todo en 32 bits.
+    PolyMod,
 }
 /// Operando: registro, o constante si vale `K`.
 const K: u16 = u16::MAX;
@@ -55,6 +71,10 @@ struct Ins {
     k: f64,
     /// Segunda constante: sumando de `MulAdd` o inverso del módulo.
     k2: f64,
+    /// Tercera: módulo de `PolyMod`.
+    k3: f64,
+    /// Opera en 32 bits: el doble de puntos por instrucción SIMD.
+    half: bool,
 }
 pub struct Program {
     code: Vec<Ins>,
@@ -75,7 +95,18 @@ struct Facts {
     int: bool,
     pos: bool,
     boolean: bool,
+    top: Top,
 }
+/// Cota superior del valor absoluto. Por defecto, ninguna.
+#[derive(Clone, Copy)]
+struct Top(f64);
+impl Default for Top {
+    fn default() -> Top {
+        Top(f64::INFINITY)
+    }
+}
+/// Todo entero menor que esto es exacto en 32 bits.
+const EXACT: f64 = 16_777_216.;
 struct Node {
     op: Op,
     d: Id,
@@ -83,6 +114,9 @@ struct Node {
     b: V,
     c: V,
     to: u32,
+    half: bool,
+    /// Sumando y módulo de `PolyMod`.
+    ks: (f64, f64),
 }
 const NONE: V = V::K(0.);
 struct Comp {
@@ -106,7 +140,7 @@ fn b2f(b: bool) -> f64 {
 fn scalar(op: Op, a: f64, b: f64) -> f64 {
     let (x, y) = (a as i64, b as i64);
     match op {
-        Op::Copy | Op::Sel | Op::SelNot | Op::If | Op::Else | Op::MulAdd | Op::AddMod | Op::Norm => a,
+        Op::Copy | Op::Narrow | Op::Widen | Op::PolyMod | Op::Sel | Op::SelNot | Op::If | Op::Else | Op::MulAdd | Op::AddMod | Op::Norm => a,
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
@@ -164,7 +198,7 @@ fn sin_deg(x: f64, cos: bool) -> f64 {
 impl Comp {
     fn fact(&self, v: V) -> Facts {
         match v {
-            V::K(k) => Facts { int: k.fract() == 0. && k.abs() < 9e15, pos: k >= 0. && k.is_sign_positive(), boolean: false },
+            V::K(k) => Facts { int: k.fract() == 0. && k.abs() < 9e15, pos: k >= 0. && k.is_sign_positive(), boolean: false, top: Top(k.abs()) },
             V::R(i) => self.facts[i as usize],
         }
     }
@@ -209,24 +243,39 @@ impl Comp {
             return V::R(*i);
         }
         let (int2, pos2) = (fa.int && fb.int, fa.pos && fb.pos);
-        let f = match op {
-            Op::Add => Facts { int: int2, pos: pos2, boolean: false },
-            Op::Mul => Facts { int: int2, pos: pos2 || a == b, boolean: false },
+        let (ta, tb) = (fa.top.0, fb.top.0);
+        let mut f = match op {
+            Op::Add => Facts { int: int2, pos: pos2, ..Facts::default() },
+            Op::Mul => Facts { int: int2, pos: pos2 || a == b, ..Facts::default() },
             Op::Sub => Facts { int: int2, ..Facts::default() },
             Op::Neg | Op::Copy => Facts { int: fa.int, ..Facts::default() },
-            Op::Abs => Facts { int: fa.int, pos: true, boolean: false },
+            Op::Abs => Facts { int: fa.int, pos: true, ..Facts::default() },
             Op::Div => Facts { pos: pos2, ..Facts::default() },
-            Op::Trunc | Op::Floor | Op::Ceil | Op::Round => Facts { int: true, pos: fa.pos, boolean: false },
-            Op::Mod | Op::ModPos | Op::Idiv => Facts { int: true, pos: pos2, boolean: false },
+            Op::Trunc | Op::Floor | Op::Ceil | Op::Round => Facts { int: true, pos: fa.pos, ..Facts::default() },
+            Op::Mod | Op::ModPos | Op::Idiv => Facts { int: true, pos: pos2, ..Facts::default() },
             Op::Sqrt => Facts { pos: true, ..Facts::default() },
-            Op::Eq | Op::Ne | Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::NotB => Facts { int: true, pos: true, boolean: true },
-            Op::And | Op::Or | Op::Xor => Facts { int: true, pos: fa.boolean && fb.boolean, boolean: fa.boolean && fb.boolean },
+            Op::Eq | Op::Ne | Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::NotB => Facts { int: true, pos: true, boolean: true, ..Facts::default() },
+            Op::And | Op::Or | Op::Xor => Facts { int: true, pos: fa.boolean && fb.boolean, boolean: fa.boolean && fb.boolean, ..Facts::default() },
             Op::NotI | Op::Shift => Facts { int: true, ..Facts::default() },
             _ => Facts::default(),
         };
+        f.top = Top(match op {
+            Op::Add => ta + tb,
+            Op::Sub => if pos2 { ta.max(tb) } else { ta + tb },
+            Op::Mul => ta * tb,
+            Op::Neg | Op::Copy | Op::Abs | Op::Trunc => ta,
+            Op::Floor | Op::Ceil | Op::Round => ta + 1.,
+            Op::Mod | Op::ModPos => ta.min(tb),
+            _ if f.boolean => 1.,
+            _ => f64::INFINITY,
+        });
+        // NaN (cero por infinito) no es cota de nada.
+        if f.top.0.is_nan() {
+            f.top = Top::default();
+        }
         let op = if op == Op::Mod && int2 && pos2 && matches!(b, V::K(k) if k >= 1.) { Op::ModPos } else { op };
         let d = self.fresh(f);
-        self.n.push(Node { op, d, a, b, c: NONE, to: 0 });
+        self.n.push(Node { op, d, a, b, c: NONE, to: 0, half: false, ks: (0., 0.) });
         self.seen.insert(k, d);
         if op == Op::Sub {
             self.defs.insert(d, (a, b));
@@ -239,7 +288,7 @@ impl Comp {
     /// Rama condicional: ejecuta `body` sobre una copia de la pila y mezcla lo que cambie.
     fn branch(&mut self, c: V, neg: bool, body: &[Ps], old: &[V], st: &mut Vec<V>, depth: u32) -> Option<()> {
         let at = self.n.len();
-        self.n.push(Node { op: if neg { Op::Else } else { Op::If }, d: u32::MAX, a: c, b: NONE, c: NONE, to: 0 });
+        self.n.push(Node { op: if neg { Op::Else } else { Op::If }, d: u32::MAX, a: c, b: NONE, c: NONE, to: 0, half: false, ks: (0., 0.) });
         self.undo.push(vec![]);
         let mut s = old.to_vec();
         self.block(body, &mut s, depth + 1)?;
@@ -261,9 +310,9 @@ impl Comp {
                 continue;
             }
             let (fo, fnw) = (self.fact(st[i]), self.fact(new));
-            let d = self.fresh(Facts { int: fo.int && fnw.int, pos: fo.pos && fnw.pos, boolean: fo.boolean && fnw.boolean });
-            pre.push(Node { op: Op::Copy, d, a: st[i], b: NONE, c: NONE, to: 0 });
-            self.n.push(Node { op: if neg { Op::SelNot } else { Op::Sel }, d, a: new, b: c, c: NONE, to: 0 });
+            let d = self.fresh(Facts { int: fo.int && fnw.int, pos: fo.pos && fnw.pos, boolean: fo.boolean && fnw.boolean, top: Top(fo.top.0.max(fnw.top.0)) });
+            pre.push(Node { op: Op::Copy, d, a: st[i], b: NONE, c: NONE, to: 0, half: false, ks: (0., 0.) });
+            self.n.push(Node { op: if neg { Op::SelNot } else { Op::Sel }, d, a: new, b: c, c: NONE, to: 0, half: false, ks: (0., 0.) });
             done.push((st[i], new, V::R(d)));
             st[i] = V::R(d);
         }
@@ -456,10 +505,12 @@ fn height(code: &[Ps], h: usize) -> Option<usize> {
 
 impl Program {
     /// `m` entradas y `n` salidas (las últimas de la pila). None si la función no es estática.
-    pub fn new(code: &[Ps], m: usize, n: usize, pos: &[bool]) -> Option<Program> {
+    /// `dom`: mínimo y máximo de cada entrada.
+    pub fn new(code: &[Ps], m: usize, n: usize, dom: &[f64]) -> Option<Program> {
         let mut c = Comp { n: vec![], facts: vec![Facts::default(); m], seen: HashMap::new(), undo: vec![], alias: HashMap::new(), defs: HashMap::new() };
-        for (f, p) in c.facts.iter_mut().zip(pos) {
-            f.pos = *p;
+        for (f, d) in c.facts.iter_mut().zip(dom.chunks_exact(2)) {
+            f.pos = d[0] >= 0.;
+            f.top = Top(d[0].abs().max(d[1].abs()));
         }
         let mut s: Vec<V> = (0..m).map(|i| V::R(i as Id)).collect();
         c.block(code, &mut s, 0)?;
@@ -506,6 +557,20 @@ impl Comp {
         out.iter().for_each(|v| cnt(&mut uses, *v));
         let mut target = vec![false; n.len() + 1];
         n.iter().filter(|x| matches!(x.op, Op::If | Op::Else)).for_each(|x| target[x.to as usize] = true);
+        // Se puede hacer en 32 bits si todo son enteros por debajo de 2^24, resultado incluido.
+        let small = |v: V| {
+            let f = self.fact(v);
+            f.int && f.top.0 < EXACT
+        };
+        for x in &mut n {
+            x.half = match x.op {
+                Op::Abs | Op::Neg => small(x.a),
+                Op::Add | Op::Sub | Op::Mul => small(x.a) && small(x.b) && small(V::R(x.d)),
+                // Margen para que la corrección del cociente también quepa.
+                Op::ModPos => small(x.a) && matches!(x.b, V::K(k) if k >= 2. && k + self.fact(x.a).top.0 < EXACT),
+                _ => false,
+            };
+        }
         let mut gone = vec![false; n.len()];
         let mut def: Vec<u32> = vec![u32::MAX; nv];
         for i in 0..n.len() {
@@ -517,7 +582,7 @@ impl Comp {
                 Op::Add => {
                     let (ja, jb) = (single(a).filter(|j| n[*j].op == Op::Mul && !gone[*j] && near(*j)), single(b).filter(|j| n[*j].op == Op::Mul && !gone[*j] && near(*j)));
                     if let (Some(p), Some(q)) = (ja, jb) {
-                        if n[p].a == n[p].b && n[q].a == n[q].b {
+                        if n[p].a == n[p].b && n[q].a == n[q].b && !n[i].half {
                             let (x, y) = (n[p].a, n[q].a);
                             (gone[p], gone[q]) = (true, true);
                             (n[i].op, n[i].a, n[i].b) = (Op::Norm, x, y);
@@ -527,8 +592,8 @@ impl Comp {
                     }
                     if let Some((j, o)) = ja.map(|j| (j, b)).or(jb.map(|j| (j, a))) {
                         let (x, y) = (n[j].a, n[j].b);
-                        // Solo una de las constantes cabe además del sumando.
                         gone[j] = true;
+                        n[i].half &= n[j].half;
                         (n[i].op, n[i].a, n[i].b, n[i].c) = (Op::MulAdd, x, y, o);
                     }
                 }
@@ -537,6 +602,7 @@ impl Comp {
                         let (x, y) = (n[j].a, n[j].b);
                         if matches!((x, y), (V::R(_), V::R(_))) {
                             gone[j] = true;
+                            n[i].half &= n[j].half;
                             let k = n[i].b;
                             (n[i].op, n[i].a, n[i].b, n[i].c) = (Op::AddMod, x, y, k);
                         }
@@ -559,6 +625,10 @@ impl Comp {
                 code.push(x);
             }
         }
+        let mut out = out.to_vec();
+        let code = self.halve(code, &mut out);
+        let out = &out[..];
+        let nv = self.facts.len();
         // Último uso de cada valor (con mezclas, la última vale como uso).
         let mut end = vec![0u32; nv];
         for (i, x) in code.iter().enumerate() {
@@ -646,7 +716,7 @@ impl Comp {
                 d = reg[v];
                 if x.op == Op::Copy && a == d {
                     // Copia innecesaria: se queda como marca para no mover los saltos.
-                    o.push(Ins { op: Op::Copy, d, a, b: K, c: K, to: 0, k: 0., k2: 0. });
+                    o.push(Ins { op: Op::Copy, d, a, b: K, c: K, to: 0, k: 0., k2: 0., k3: 0., half: false });
                     continue;
                 }
             }
@@ -662,7 +732,10 @@ impl Comp {
             if x.op == Op::MulAdd && a == K && b == K {
                 return None;
             }
-            o.push(Ins { op: x.op, d, a, b, c, to: x.to, k, k2 });
+            if x.op == Op::PolyMod {
+                k2 = x.ks.0;
+            }
+            o.push(Ins { op: x.op, d, a, b, c, to: x.to, k, k2, k3: x.ks.1, half: x.half });
         }
         let out = out.iter().map(|v| match v {
             V::K(k) => (K, *k),
@@ -678,6 +751,92 @@ impl Comp {
             x
         }).collect();
         Some(Program { code, regs: top as usize, ins: m, out })
+    }
+}
+impl Comp {
+    /// Coloca las conversiones entre 64 y 32 bits, si compensan, y junta producto, sumas y módulo.
+    fn halve(&mut self, code: Vec<Node>, out: &mut [V]) -> Vec<Node> {
+        let mut is_half = vec![false; self.facts.len()];
+        code.iter().filter(|x| x.half).for_each(|x| is_half[x.d as usize] = true);
+        let mut target = vec![false; code.len() + 1];
+        code.iter().filter(|x| matches!(x.op, Op::If | Op::Else)).for_each(|x| target[x.to as usize] = true);
+        let total = code.iter().filter(|x| x.half).count();
+        let mut made = 0;
+        let mut o: Vec<Node> = Vec::with_capacity(code.len() + 16);
+        let mut pos = vec![0u32; code.len() + 1];
+        // Conversión ya hecha de cada valor, válida en el tramo recto actual.
+        let mut conv: HashMap<Id, Id> = HashMap::new();
+        let plain: Vec<(Op, Id, V, V, V, u32)> = code.iter().map(|x| (x.op, x.d, x.a, x.b, x.c, x.to)).collect();
+        for (i, mut x) in code.into_iter().enumerate() {
+            if target[i] || matches!(x.op, Op::If | Op::Else) {
+                conv.clear();
+            }
+            pos[i] = o.len() as u32;
+            for v in [&mut x.a, &mut x.b, &mut x.c] {
+                if let V::R(r) = *v {
+                    if is_half[r as usize] != x.half {
+                        let d = *conv.entry(r).or_insert_with(|| {
+                            self.facts.push(self.facts[r as usize]);
+                            let d = self.facts.len() as Id - 1;
+                            o.push(Node { op: if x.half { Op::Narrow } else { Op::Widen }, d, a: V::R(r), b: NONE, c: NONE, to: 0, half: false, ks: (0., 0.) });
+                            made += 1;
+                            d
+                        });
+                        *v = V::R(d);
+                    }
+                }
+            }
+            // Una mezcla cambia el registro: su conversión anterior ya no vale.
+            if matches!(x.op, Op::Sel | Op::SelNot | Op::Copy) {
+                conv.remove(&x.d);
+            }
+            o.push(x);
+        }
+        pos[plain.len()] = o.len() as u32;
+        // Las salidas se leen en 64 bits.
+        let wide: Vec<V> = out
+            .iter()
+            .map(|v| match *v {
+                V::R(r) if is_half[r as usize] => {
+                    self.facts.push(self.facts[r as usize]);
+                    let d = self.facts.len() as Id - 1;
+                    o.push(Node { op: Op::Widen, d, a: V::R(r), b: NONE, c: NONE, to: 0, half: false, ks: (0., 0.) });
+                    made += 1;
+                    V::R(d)
+                }
+                v => v,
+            })
+            .collect();
+        if total == 0 || total < made * 3 {
+            return plain.into_iter().map(|(op, d, a, b, c, to)| Node { op, d, a, b, c, to, half: false, ks: (0., 0.) }).collect();
+        }
+        out.copy_from_slice(&wide);
+        o.iter_mut().filter(|x| matches!(x.op, Op::If | Op::Else)).for_each(|x| x.to = pos[x.to as usize]);
+        self.poly(o)
+    }
+    /// a·b + k seguido de (· + c) mod p, de un solo uso: una instrucción.
+    fn poly(&self, mut o: Vec<Node>) -> Vec<Node> {
+        if o.iter().any(|x| matches!(x.op, Op::If | Op::Else)) {
+            return o;
+        }
+        let mut uses = vec![0u32; self.facts.len()];
+        o.iter().flat_map(|x| [x.a, x.b, x.c]).for_each(|v| if let V::R(r) = v { uses[r as usize] += 1 });
+        let mut keep = vec![true; o.len()];
+        for i in 1..o.len() {
+            let (p, x) = (&o[i - 1], &o[i]);
+            if x.op != Op::AddMod || !x.half || p.op != Op::MulAdd || !p.half || uses[p.d as usize] != 1 {
+                continue;
+            }
+            let c = if x.a == V::R(p.d) { x.b } else if x.b == V::R(p.d) { x.a } else { continue };
+            let (V::K(k), V::K(m)) = (p.c, x.c) else { continue };
+            let (a, b) = if matches!(p.a, V::K(_)) { (p.b, p.a) } else { (p.a, p.b) };
+            keep[i - 1] = false;
+            let x = &mut o[i];
+            (x.op, x.a, x.b, x.c, x.ks) = (Op::PolyMod, a, b, c, (k, m));
+        }
+        let mut k = keep.into_iter();
+        o.retain(|_| k.next().unwrap());
+        o
     }
 }
 /// Primera mezcla del grupo contiguo al que pertenece la mezcla `i`.
@@ -728,6 +887,10 @@ impl Program {
         while pc < self.code.len() {
             let x = &self.code[pc];
             pc += 1;
+            if x.half {
+                half(r, x);
+                continue;
+            }
             macro_rules! un {
                 ($f:expr) => {{
                     let (a, d) = two(r, x.a, x.d);
@@ -799,6 +962,20 @@ impl Program {
                         d[i] = mod_pos(a[i], k, q);
                     }
                 }
+                Op::Narrow => {
+                    let (a, d) = two(r, x.a, x.d);
+                    let d = d.small_mut();
+                    for i in 0..N {
+                        d[i] = a[i] as f32;
+                    }
+                }
+                Op::Widen => {
+                    let (a, d) = two(r, x.a, x.d);
+                    let a = a.small();
+                    for i in 0..N {
+                        d[i] = a[i] as f64;
+                    }
+                }
                 Op::Copy => {
                     r[x.d as usize] = if x.a == K { Lane([x.k; N]) } else { r[x.a as usize] };
                 }
@@ -864,6 +1041,109 @@ fn muladd(r: &mut [Lane], x: &Ins, c: &Lane) {
         }
     }
 }
+/// Instrucciones en 32 bits. Todos los valores son enteros exactos por debajo de 2^24.
+#[inline(always)]
+fn half(r: &mut [Lane], x: &Ins) {
+    macro_rules! bin {
+        ($f:expr) => {{
+            if x.b == K || x.a == K {
+                let k = x.k as f32;
+                let (a, d) = two(r, if x.b == K { x.a } else { x.b }, x.d);
+                let (a, d) = (a.small(), d.small_mut());
+                if x.b == K {
+                    for i in 0..N {
+                        d[i] = $f(a[i], k);
+                    }
+                } else {
+                    for i in 0..N {
+                        d[i] = $f(k, a[i]);
+                    }
+                }
+            } else {
+                let (a, b, d) = three(r, x.a, x.b, x.d);
+                let (a, b, d) = (a.small(), b.small(), d.small_mut());
+                for i in 0..N {
+                    d[i] = $f(a[i], b[i]);
+                }
+            }
+        }};
+    }
+    match x.op {
+        Op::Add => bin!(|a: f32, b: f32| a + b),
+        Op::Sub => bin!(|a: f32, b: f32| a - b),
+        Op::Mul => bin!(|a: f32, b: f32| a * b),
+        Op::Abs | Op::Neg => {
+            let (a, d) = two(r, x.a, x.d);
+            let (a, d) = (a.small(), d.small_mut());
+            for i in 0..N {
+                d[i] = if x.op == Op::Abs { a[i].abs() } else { -a[i] };
+            }
+        }
+        Op::ModPos => {
+            let (k, q) = (x.k as f32, 1. / x.k as f32);
+            let (a, d) = two(r, x.a, x.d);
+            let (a, d) = (a.small(), d.small_mut());
+            for i in 0..N {
+                d[i] = mod_small(a[i], k, q);
+            }
+        }
+        Op::AddMod => {
+            let (k, q) = (x.k as f32, 1. / x.k as f32);
+            let (a, b, d) = three(r, x.a, x.b, x.d);
+            let (a, b, d) = (a.small(), b.small(), d.small_mut());
+            for i in 0..N {
+                d[i] = mod_small(a[i] + b[i], k, q);
+            }
+        }
+        Op::MulAdd if x.c == K => {
+            let c = x.k2 as f32;
+            bin!(|a: f32, b: f32| a * b + c)
+        }
+        Op::MulAdd | Op::PolyMod => {
+            assert!(x.c != x.d && (x.c as usize) < r.len());
+            // Seguro: registro válido y distinto del destino.
+            let c = unsafe { &*r.as_ptr().add(x.c as usize) }.small();
+            let (e, m) = if x.op == Op::PolyMod { (x.k2 as f32, x.k3 as f32) } else { (0., 0.) };
+            let q = 1. / m;
+            let poly = x.op == Op::PolyMod;
+            if x.b == K || x.a == K {
+                let k = x.k as f32;
+                let (a, d) = two(r, if x.b == K { x.a } else { x.b }, x.d);
+                let (a, d) = (a.small(), d.small_mut());
+                if poly {
+                    for i in 0..N {
+                        d[i] = mod_small(a[i] * k + e + c[i], m, q);
+                    }
+                } else {
+                    for i in 0..N {
+                        d[i] = a[i] * k + c[i];
+                    }
+                }
+            } else {
+                let (a, b, d) = three(r, x.a, x.b, x.d);
+                let (a, b, d) = (a.small(), b.small(), d.small_mut());
+                if poly {
+                    for i in 0..N {
+                        d[i] = mod_small(a[i] * b[i] + e + c[i], m, q);
+                    }
+                } else {
+                    for i in 0..N {
+                        d[i] = a[i] * b[i] + c[i];
+                    }
+                }
+            }
+        }
+        _ => unreachable!("operación sin versión de 32 bits"),
+    }
+}
+/// Como `mod_pos`, con a + k < 2^24: el cociente falla en una unidad como mucho.
+#[inline(always)]
+fn mod_small(a: f32, k: f32, inv: f32) -> f32 {
+    let q = (a * inv).trunc();
+    let r = a - q * k;
+    let r = if r < 0. { r + k } else { r };
+    if r >= k { r - k } else { r }
+}
 /// Resto de enteros no negativos con el inverso ya calculado y corrección de una unidad.
 #[inline(always)]
 fn mod_pos(a: f64, k: f64, inv: f64) -> f64 {
@@ -902,8 +1182,12 @@ mod tests {
     use crate::color::Func;
     /// Compara el código compilado con el intérprete, punto a punto.
     fn same(src: &str, m: usize, n: usize) {
+        same_in(src, m, n, &[]);
+    }
+    /// Con dominio declarado; devuelve cuántas instrucciones van en 32 bits.
+    fn same_in(src: &str, m: usize, n: usize, dom: &[f64]) -> usize {
         let code = Func::parse_ps(src.as_bytes()).expect("sintaxis");
-        let p = Program::new(&code, m, n, &[]).unwrap_or_else(|| panic!("no compila: {src}"));
+        let p = Program::new(&code, m, n, dom).unwrap_or_else(|| panic!("no compila: {src}"));
         let mut r = p.regs();
         let mut seed = 12345u64;
         for _ in 0..4 {
@@ -911,7 +1195,11 @@ mod tests {
             for (l, v) in inp.iter_mut().enumerate() {
                 for (i, x) in v.iter_mut().enumerate() {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    *x = ((seed >> 33) % 2001) as f64 / 500. - 2.;
+                    let u = (seed >> 33) % 2001;
+                    *x = match dom.get(i * 2..i * 2 + 2) {
+                        Some(d) => d[0] + (d[1] - d[0]) * u as f64 / 2000.,
+                        None => u as f64 / 500. - 2.,
+                    };
                     p.input(&mut r, i)[l] = *x;
                 }
             }
@@ -926,6 +1214,37 @@ mod tests {
                 }
             }
         }
+        p.code.iter().filter(|x| x.half).count()
+    }
+    #[test]
+    fn enteros_en_32_bits() {
+        let mut s = 7u64;
+        let mut rnd = |n: u64| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) % n
+        };
+        // Cadenas modulares al azar, con módulos hasta el límite de lo exacto y pasado el límite.
+        for top in [10, 300, 4000, 4095, 5000, 60000] {
+            for _ in 0..30 {
+                let m = 2 + rnd(top);
+                let mut p = String::from("{ cvi exch cvi exch ");
+                for _ in 0..40 {
+                    match rnd(4) {
+                        0 => p.push_str(&format!("dup {} mul {} add 3 -1 roll add {m} mod ", rnd(m), rnd(m))),
+                        1 => p.push_str(&format!("dup dup mul {} add 3 -1 roll add {m} mod ", rnd(m))),
+                        2 => p.push_str(&format!("exch {} add {m} mod ", rnd(m))),
+                        _ => p.push_str("2 copy sub abs 3 1 roll pop exch "),
+                    }
+                }
+                p.push('}');
+                let n = same_in(&p, 2, 2, &[0., 1000., 0., 1000.]);
+                assert!(n > 0 || m > 4000, "sin instrucciones de 32 bits: {p}");
+            }
+        }
+        // Un dominio que no cabe no se estrecha.
+        assert_eq!(same_in("{ cvi exch cvi 3 mul exch 5 mul add 7 mul 9 add 11 mul 2 div }", 2, 1, &[0., 1e8, 0., 1e8]), 0);
+        // Negativos: el resto conserva el signo y no entra por el camino de los positivos.
+        same_in("{ cvi 7 mul 3 sub 13 mod exch cvi 5 mul 1 add 17 mod }", 2, 2, &[-1000., 1000., -1000., 1000.]);
     }
     #[test]
     fn igual_que_el_interprete() {
@@ -981,7 +1300,7 @@ mod medida {
         let t = std::time::Instant::now();
         let code = crate::color::Func::parse_ps(&std::fs::read(f).unwrap()).unwrap();
         let t1 = t.elapsed();
-        let p = Program::new(&code, 2, 3, &[std::env::var("POS").is_ok(); 2]).unwrap();
+        let p = Program::new(&code, 2, 3, &if std::env::var("POS").is_ok() { [0., 1000., 0., 1000.] } else { [-1e9, 1e9, -1e9, 1e9] }).unwrap();
         println!("leer {t1:?}, compilar {:?}, {} instrucciones, {} registros", t.elapsed() - t1, p.len(), p.regs);
         let mut h: HashMap<String, usize> = HashMap::new();
         p.code.iter().for_each(|x| *h.entry(format!("{:?}{}{}{}", x.op, if x.a == K { "k" } else { "" }, if x.b == K { "k" } else { "" }, if x.c == K { "k" } else { "" })).or_default() += 1);
