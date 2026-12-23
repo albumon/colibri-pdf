@@ -543,7 +543,8 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             return stroke(rs, &q, &Mat::ID, &st);
         }
     }
-    let mut hw = st.width / 2.;
+    // Más allá de millones de píxeles solo se perderían decimales.
+    let mut hw = (st.width / 2.).min(1e7 / sc);
     // Grosor mínimo de un píxel en cada eje principal.
     let (sx, sy) = ((m.0[0].hypot(m.0[1])).max(1e-9), (m.0[2].hypot(m.0[3])).max(1e-9));
     let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
@@ -818,7 +819,7 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
             } else if da < -std::f64::consts::PI {
                 da += std::f64::consts::TAU;
             }
-            let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().max(1.) as usize;
+            let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().clamp(1., 200.) as usize;
             let mut v = std::mem::take(&mut rs.poly_pts);
             v.clear();
             v.push(m.pt(c.0, c.1));
@@ -865,6 +866,25 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Con un grosor descomunal el arco de la unión redonda sigue teniendo pocos tramos.
+    #[test]
+    fn union_enorme() {
+        struct Sum(usize);
+        impl Sink for Sum {
+            fn span(&mut self, _y: i32, x0: i32, x1: i32, a: u8) {
+                self.0 += if a == 255 { (x1 - x0) as usize } else { 0 };
+            }
+        }
+        for w in [1e4, 1e24, 1e300] {
+            let mut rs = Raster::new();
+            rs.begin(IRect::new(0, 0, 40, 40));
+            let p = [Seg::M(10., 10.), Seg::L(30., 10.), Seg::L(30., 30.)];
+            stroke(&mut rs, &p, &Mat::ID, &Stroke { width: w, cap: 1, join: 1, miter: 10., dash: vec![], phase: 0. });
+            let mut s = Sum(0);
+            rs.sweep(false, &mut s);
+            assert!(s.0 == 1600, "{w}: {}", s.0);
+        }
+    }
     /// Trazos de longitud cero: un disco con remates redondos y nada con los demás.
     #[test]
     fn trazo_de_longitud_cero() {
