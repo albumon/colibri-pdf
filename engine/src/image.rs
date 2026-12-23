@@ -202,7 +202,10 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
         return None;
     }
     let (ow, oh) = (w.div_ceil(r), h.div_ceil(r));
-    let mut red = Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * n], out: Vec::with_capacity(ow * oh * n) };
+    // Con paleta o tinta, la muestra no es proporcional al color: se promedian los colores.
+    let lut = (n == 1 && !matches!(**cs, Cs::Gray)).then(|| (0..256).map(|v| cs.rgb(&[ramp(cs, v)])).map(|c| c[0] as u64 | (c[1] as u64) << 21 | (c[2] as u64) << 42).collect::<Vec<_>>());
+    let (on, cs) = if lut.is_some() { (3, &Rc::new(Cs::Rgb)) } else { (n, cs) };
+    let mut red = Reduce { w, n, on, lut, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * on], out: Vec::with_capacity(ow * oh * on) };
     let mut rows = Rows { rb, n, png: png.then(|| (vec![], vec![])) };
     let mut pos = 0;
     let mut next = |b: &mut Vec<u8>| {
@@ -267,8 +270,8 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     #[cfg(target_arch = "wasm32")]
     go(&mut |b| rows.push(b, &mut |l| red.push(l)));
     red.end();
-    red.out.resize(ow * oh * n, 0);
-    let src = Src { w: ow, h: oh, n, bpc: 8, data: red.out, shift: 0, cs: None, alpha: None };
+    red.out.resize(ow * oh * on, 0);
+    let src = Src { w: ow, h: oh, n: on, bpc: 8, data: red.out, shift: 0, cs: None, alpha: None };
     Some(convert(&src, 1, cs, None, None))
 }
 /// Deshace los filtros PNG, si los hay, fila a fila.
@@ -298,10 +301,19 @@ impl Rows {
         true
     }
 }
+/// Componente que corresponde a la muestra de 8 bits `v`.
+fn ramp(cs: &Cs, v: usize) -> f64 {
+    let d = cs.decode(8);
+    d[0] + v as f64 / 255. * (d[1] - d[0])
+}
 /// Acumula filas de bytes y emite medias de celdas de r × r.
 struct Reduce {
     w: usize,
     n: usize,
+    /// Componentes que salen: los de entrada, o RGB si hay tabla.
+    on: usize,
+    /// Color de cada muestra, con 21 bits por canal.
+    lut: Option<Vec<u64>>,
     r: usize,
     rb: usize,
     h: usize,
@@ -334,6 +346,16 @@ impl Reduce {
     fn line(&mut self, l: &[u8]) {
         let (n, r) = (self.n, self.r);
         match n {
+            1 if self.lut.is_some() => {
+                let lut: &[u64; 256] = self.lut.as_deref().unwrap().try_into().unwrap();
+                for (a, c) in self.acc.chunks_exact_mut(3).zip(l.chunks(r)) {
+                    // Hasta 8192 sumandos de 8 bits caben en 21.
+                    for c in c.chunks(8192) {
+                        let t: u64 = c.iter().map(|v| lut[*v as usize]).sum();
+                        a.iter_mut().enumerate().for_each(|(i, a)| *a += (t >> (21 * i)) as u32 & 0x1fffff);
+                    }
+                }
+            }
             1 => self.acc.iter_mut().zip(l.chunks(r)).for_each(|(a, c)| *a += c.iter().map(|v| *v as u32).sum::<u32>()),
             3 => {
                 for (a, c) in self.acc.chunks_exact_mut(3).zip(l.chunks(3 * r)) {
@@ -369,7 +391,7 @@ impl Reduce {
         }
     }
     fn flush(&mut self, rows: usize) {
-        for (x, a) in self.acc.chunks_exact_mut(self.n).enumerate() {
+        for (x, a) in self.acc.chunks_exact_mut(self.on).enumerate() {
             let k = (((x + 1) * self.r).min(self.w) - x * self.r) as u32 * rows as u32;
             for v in a {
                 self.out.push(((*v + k / 2) / k) as u8);
@@ -749,7 +771,7 @@ mod tests {
             let rb = w * n;
             let raw: Vec<u8> = (0..h).flat_map(|y| std::iter::once((y % 6) as u8).chain((0..rb).map(|_| rnd(256) as u8)).collect::<Vec<_>>()).collect();
             let p = Dict(vec![("Predictor".into(), Obj::Int(15)), ("Colors".into(), Obj::Int(n as i64)), ("Columns".into(), Obj::Int(w as i64))].into_iter().collect());
-            let new = || Reduce { w, n, r, rb, h, row: vec![], y: 0, acc: vec![0; w.div_ceil(r) * n], out: vec![] };
+            let new = || Reduce { w, n, on: n, lut: None, r, rb, h, row: vec![], y: 0, acc: vec![0; w.div_ceil(r) * n], out: vec![] };
             let mut want = new();
             want.push(&crate::filter::predictor(raw.clone(), &p));
             want.end();
@@ -762,5 +784,17 @@ mod tests {
                 assert!(got.out == want.out, "{n} canales, trozos de {cut}");
             }
         }
+    }
+    /// Una imagen enorme con paleta promedia los colores, no los números de la paleta.
+    #[test]
+    fn reducir_con_paleta() {
+        let w = 20_000;
+        let lut = (0..256).map(|v| [255u64, 128 << 21, 255 << 42].get(v).copied().unwrap_or(0)).collect();
+        let mut red = Reduce { w, n: 1, on: 3, lut: Some(lut), r: 10_000, rb: w, h: 2, row: vec![], y: 0, acc: vec![0; 6], out: vec![] };
+        // Celda izquierda, rojo y azul a medias; la derecha, verde. En trozos que no coinciden con las filas.
+        let row: Vec<u8> = (0..w).map(|x| if x < 10_000 { (x % 2 * 2) as u8 } else { 1 }).collect();
+        row.repeat(2).chunks(7001).for_each(|b| drop(red.push(b)));
+        red.end();
+        assert_eq!(red.out, [128, 0, 128, 0, 128, 0]);
     }
 }
