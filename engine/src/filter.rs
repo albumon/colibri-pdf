@@ -3,12 +3,12 @@ use crate::obj::*;
 
 // ---------- Inflate ----------
 /// Entradas de las tablas de Huffman: bits 0-7, los que consume; el resto depende de la clase.
-/// Uno o dos literales ya resueltos: cuántos en los bits 8-9 y sus valores desde el 16.
-const LIT: u32 = 1 << 31;
-/// El código sigue en otra tabla: su inicio en los bits 8-27 y su tamaño en los 0-7.
-const MORE: u32 = 1 << 30;
-/// Cualquier otro símbolo, en los bits 8-23.
-const SYM: u32 = 1 << 29;
+/// Uno o dos literales ya resueltos: cuántos en los bits 8-9 y sus valores en los 16-31.
+const LIT: u32 = 1 << 10;
+/// El código sigue en otra tabla: su inicio en los bits 16-31 y su tamaño en los 0-7.
+const MORE: u32 = 1 << 11;
+/// Cualquier otro símbolo, en los bits 16-31.
+const SYM: u32 = 1 << 12;
 struct Huff {
     /// Tabla de 2^bits entradas, seguida de las secundarias. 0 = código que no existe.
     t: Vec<u32>,
@@ -43,17 +43,17 @@ impl Huff {
                 continue;
             }
             let r = (c.reverse_bits() >> (32 - l)) as usize;
-            let e = if lits && s < 256 { LIT | 1 << 8 | (s as u32) << 16 } else { SYM | (s as u32) << 8 };
+            let e = if lits && s < 256 { LIT | 1 << 8 | (s as u32) << 16 } else { SYM | (s as u32) << 16 };
             if l <= bits {
                 t[r..1 << bits].iter_mut().step_by(1 << l).for_each(|v| *v = e | l);
             } else {
                 let sub = long - bits;
                 let i = r & ((1 << bits) - 1);
                 if t[i] & MORE == 0 {
-                    t[i] = MORE | (t.len() as u32) << 8 | sub;
+                    t[i] = MORE | (t.len() as u32) << 16 | sub;
                     t.resize(t.len() + (1 << sub), 0);
                 }
-                let o = (t[i] >> 8 & 0xfffff) as usize;
+                let o = (t[i] >> 16) as usize;
                 t[o..o + (1 << sub)][r >> bits..].iter_mut().step_by(1 << (l - bits)).for_each(|v| *v = e | l);
             }
         }
@@ -66,7 +66,7 @@ impl Huff {
                     let l = e & 255;
                     let f = t[i >> l];
                     if f & LIT != 0 && f >> 8 & 3 == 1 && l + (f & 255) <= bits {
-                        t[i] = LIT | 2 << 8 | (l + (f & 255)) | (e & 0xff_0000) | (f & 0xff_0000) << 8;
+                        t[i] = LIT | 2 << 8 | (l + (f & 255)) | (e & 0xff_0000) | f >> 16 << 24;
                     }
                 }
             }
@@ -163,13 +163,13 @@ impl<B: Feed> Bits<B> {
         if e & MORE == 0 {
             return e;
         }
-        h.t[(e >> 8 & 0xfffff) as usize + (self.acc >> h.bits & ((1 << (e & 255)) - 1)) as usize]
+        h.t[(e >> 16) as usize + (self.acc >> h.bits & ((1 << (e & 255)) - 1)) as usize]
     }
     #[inline(always)]
     fn sym(&mut self, h: &Huff) -> Option<u32> {
         let e = self.look(h);
         self.take(e & 255);
-        (e != 0).then_some(e >> 8 & 0xffff)
+        (e != 0).then_some(e >> 16)
     }
 }
 const LB: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -345,7 +345,7 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                         continue;
                     }
                     r.take(e & 255);
-                    let s = (e >> 8 & 0xffff) as usize;
+                    let s = (e >> 16) as usize;
                     if s == 256 {
                         break;
                     }
