@@ -18,6 +18,7 @@ pub mod mq;
 pub mod obj;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod par;
+pub mod pipe;
 pub mod ps;
 pub mod raster;
 pub mod shade;

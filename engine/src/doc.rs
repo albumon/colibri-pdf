@@ -727,6 +727,30 @@ impl Doc {
         }
         (b, None)
     }
+    /// Como `data`, pero por trozos y sin tenerlo todo en memoria cuando se puede. `out` devuelve
+    /// false para parar.
+    pub fn data_chunks(&self, s: &Stream, out: &mut dyn FnMut(&[u8]) -> bool) {
+        let plain = match &self.filters(s)[..] {
+            [(k, p)] => matches!(&k[..], "FlateDecode" | "Fl") && p.get("Predictor").and_then(|o| o.int()).unwrap_or(1) < 2,
+            _ => false,
+        };
+        let Some((off, len)) = self.span(s).filter(|_| plain) else {
+            out(&self.data(s));
+            return;
+        };
+        let mut pos = 0;
+        filter::inflate_chunks(
+            &mut |b| {
+                let k = (len - pos).min(1 << 20) as usize;
+                let a = b.len();
+                b.resize(a + k, 0);
+                self.read_at(off + pos, &mut b[a..]);
+                pos += k as u64;
+                pos < len
+            },
+            out,
+        );
+    }
     pub fn data(&self, s: &Stream) -> Vec<u8> {
         self.data_img(s).0
     }

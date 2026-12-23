@@ -273,7 +273,8 @@ impl T1<'_> {
                                             Seg::M(x, y) => Seg::M(x + dx, y + dy),
                                             Seg::L(x, y) => Seg::L(x + dx, y + dy),
                                             Seg::C(a, b, c, d, e, f) => Seg::C(a + dx, b + dy, c + dx, d + dy, e + dx, f + dy),
-                                            Seg::Z => Seg::Z,
+                                            // Los contornos de letra no llevan rectángulos.
+                        Seg::Z | Seg::R(..) => Seg::Z,
                                         }));
                                     }
                                 }

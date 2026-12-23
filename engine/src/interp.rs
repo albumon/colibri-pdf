@@ -4,6 +4,7 @@ use crate::doc::{norm, Doc};
 use crate::font::{Char, Font, Glyph};
 use crate::image::{self, bilinear, mix, mul, pack, Img};
 use crate::obj::*;
+use crate::pipe::Reader;
 use crate::raster::{self, IRect, Mat, Path, Raster, Seg, Sink, Stroke};
 use crate::shade::{self, night};
 use std::cell::{Cell, RefCell};
@@ -362,9 +363,25 @@ pub struct Render<'a> {
     /// Mosaicos abiertos en este momento.
     path: Vec<u32>,
     calls: u32,
+    /// Contenido de la página servido por otro hilo.
+    pipe: Option<Reader>,
     page_area: f64,
 }
 
+/// De dónde salen las órdenes de un contenido.
+enum Ops<'a> {
+    Text(Lexer<'a>),
+    Pipe(Reader),
+}
+impl Ops<'_> {
+    #[inline]
+    fn obj(&mut self) -> Option<Obj> {
+        match self {
+            Ops::Text(l) => l.obj(),
+            Ops::Pipe(r) => r.obj(),
+        }
+    }
+}
 enum Source<'b> {
     Solid(u32),
     Row(&'b dyn Fn(i32, i32, &mut [u32])),
@@ -594,11 +611,16 @@ pub fn page_matrix(crop: [f64; 4], rot: i32, s: f64) -> (Mat, f64, f64) {
 
 /// Dibuja la región `r` (en píxeles de la página completa a escala `scale`).
 pub fn render(doc: &Doc, c: &Caches, page: usize, scale: f64, r: IRect, night_mode: bool) -> Option<Layer> {
+    render_from(doc, c, page, scale, r, night_mode, None)
+}
+/// Con `pipe`, el contenido de la página llega ya separado en órdenes desde otro hilo.
+pub fn render_from(doc: &Doc, c: &Caches, page: usize, scale: f64, r: IRect, night_mode: bool, pipe: Option<Reader>) -> Option<Layer> {
     let p = doc.page(page)?;
     let (m, w, h) = page_matrix(p.crop, p.rotate, scale * p.unit);
     let white = if night_mode { night([255; 3]) } else { [255; 3] };
     let mut x = Render::new(doc, c, r, pack(white[0] as u32, white[1] as u32, white[2] as u32, 255), m, night_mode);
     x.page_area = w * h * (scale * p.unit).powi(2);
+    x.pipe = pipe;
     x.page(page, &p.dict);
     Some(x.layer)
 }
@@ -617,6 +639,7 @@ fn is_rect(p: &[Seg], m: &Mat) -> Option<[f64; 4]> {
     let mut v = vec![];
     for s in p {
         match *s {
+            Seg::R(x, y, w, h) if v.is_empty() => v.extend(raster::corners(x, y, w, h).map(|p| m.pt(p.0, p.1))),
             Seg::M(x, y) if v.is_empty() => v.push(m.pt(x, y)),
             Seg::L(x, y) if !v.is_empty() => v.push(m.pt(x, y)),
             Seg::Z => {}
@@ -679,12 +702,15 @@ impl<'a> Render<'a> {
             text: None,
             path: vec![],
             calls: 0,
+            pipe: None,
             page_area: 0.,
         }
     }
     fn page(&mut self, i: usize, d: &Rc<Dict>) {
         // El contenido descomprimido se reutiliza entre teselas y niveles de zoom.
-        let hit = self.c.content.borrow().as_ref().filter(|c| c.0 == i).map(|c| c.1.clone());
+        let pipe = self.pipe.take();
+        let hit = if pipe.is_some() { Some(Rc::new(vec![])) } else { None };
+        let hit = hit.or_else(|| self.c.content.borrow().as_ref().filter(|c| c.0 == i).map(|c| c.1.clone()));
         let content = hit.unwrap_or_else(|| {
             let mut b = vec![];
             match self.doc.get(d, "Contents") {
@@ -722,7 +748,10 @@ impl<'a> Render<'a> {
         // Un grupo de página se mezcla sobre fondo transparente, no sobre el papel.
         let iso = self.text.is_none() && !self.doc.get(d, "Group").is_null() && res.as_deref().is_some_and(|r| self.has_blend(r));
         let paper = iso.then(|| std::mem::replace(&mut self.layer, Layer::new(init.clip, 0)));
-        self.run(&content, res.as_deref());
+        match pipe {
+            Some(p) => self.run_from(Ops::Pipe(p), res.as_deref()),
+            None => self.run(&content, res.as_deref()),
+        }
         self.stack.clear();
         self.hidden = 0;
         self.gs = init;
@@ -863,6 +892,11 @@ impl<'a> Render<'a> {
                     r[i + 2] = c + w / 2.;
                 }
             }
+            // Fuera del recorte: nada que rellenar (con patrones, tampoco).
+            let c = self.gs.clip;
+            if r[2] < c.x0 as f64 || r[0] > c.x1 as f64 || r[3] < c.y0 as f64 || r[1] > c.y1 as f64 {
+                return;
+            }
             self.rs.line(r[0], r[1], r[0], r[3]);
             self.rs.line(r[2], r[3], r[2], r[1]);
         } else {
@@ -910,6 +944,7 @@ impl<'a> Render<'a> {
                     add(e, f);
                 }
                 Seg::Z => {}
+                Seg::R(x, y, w, h) => raster::corners(x, y, w, h).iter().for_each(|p| add(p.0, p.1)),
             }
         }
         let r = self.gs.clip.and(&IRect::out(bb));
@@ -1602,6 +1637,19 @@ impl<'a> Render<'a> {
         let ctm = self.gs.ctm;
         let vis = self.hidden == 0;
         let f = font.clone();
+        if self.text.is_none() && self.gs.mode < 4 && !f.vertical && f.type3.is_none() {
+            // Renglón horizontal por completo encima o debajo del recorte: solo avanza.
+            let m = Mat([size * tz, 0., 0., size, 0., rise]).then(tm).then(&ctm);
+            let ext = m.0[0].hypot(m.0[1]).max(m.0[2].hypot(m.0[3])) * 2.5;
+            let (y, r) = (m.0[5], self.gs.clip);
+            if m.0[1] == 0. && (y + ext < r.y0 as f64 || y - ext > r.y1 as f64) {
+                font.chars(s, |c| {
+                    let adv = (c.w * size + tc + if c.space { tw } else { 0. }) * tz;
+                    *tm = Mat([1., 0., 0., 1., adv, 0.]).then(tm);
+                });
+                return;
+            }
+        }
         font.chars(s, |c| {
             let adv = if f.vertical { c.w * size + tc + if c.space { tw } else { 0. } } else { (c.w * size + tc + if c.space { tw } else { 0. }) * tz };
             let mut m = Mat([size * tz, 0., 0., size, 0., rise]).then(tm).then(&ctm);
@@ -1704,7 +1752,7 @@ impl<'a> Render<'a> {
                 Seg::M(x, y) => { let p = m.pt(x, y); Seg::M(p.0, p.1) }
                 Seg::L(x, y) => { let p = m.pt(x, y); Seg::L(p.0, p.1) }
                 Seg::C(a, b, c, d, e, f) => { let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f)); Seg::C(p.0, p.1, q.0, q.1, r.0, r.1) }
-                Seg::Z => Seg::Z,
+                Seg::Z | Seg::R(..) => Seg::Z,
             }));
         }
     }
@@ -1733,7 +1781,7 @@ impl<'a> Render<'a> {
                     add(c, d);
                     add(e, f)
                 }
-                Seg::Z => {}
+                Seg::Z | Seg::R(..) => {}
             }
         }
         if bb[2] < bb[0] || !(bb[2] - bb[0] < 4000.) || !(bb[3] - bb[1] < 4000.) {
@@ -1954,12 +2002,15 @@ impl<'a> Render<'a> {
 
     // ---------- Bucle principal ----------
     pub fn run(&mut self, b: &[u8], res: Option<&Dict>) {
+        let mut l = Lexer::new(b, 0);
+        l.content = true;
+        self.run_from(Ops::Text(l), res)
+    }
+    fn run_from(&mut self, mut l: Ops, res: Option<&Dict>) {
         let doc = self.doc;
         let sub = |k: &str| res.map(|r| doc.get(r, k)).and_then(|o| o.dict().cloned()).unwrap_or_default();
         let (xobj, fonts, gstates, spaces, pats, shades) = (sub("XObject"), sub("Font"), sub("ExtGState"), sub("ColorSpace"), sub("Pattern"), sub("Shading"));
         let mut csmap: HashMap<Name, Option<Rc<Cs>>> = HashMap::default();
-        let mut l = Lexer::new(b, 0);
-        l.content = true;
         let mut st: Vec<Obj> = Vec::with_capacity(16);
         let mut path: Path = vec![];
         let mut cur = (0., 0.);
@@ -2039,7 +2090,7 @@ impl<'a> Render<'a> {
                 }
                 b"re" => {
                     let (x, y, w, h) = (e(4, 0), e(4, 1), e(4, 2), e(4, 3));
-                    path.extend([Seg::M(x, y), Seg::L(x + w, y), Seg::L(x + w, y + h), Seg::L(x, y + h), Seg::Z]);
+                    path.push(Seg::R(x, y, w, h));
                     cur = (x, y);
                 }
                 b"W" => wclip = Some(false),
@@ -2118,6 +2169,9 @@ impl<'a> Render<'a> {
                     }
                 }
                 b"BI" => {
+                    // Por la cadena nunca llega una imagen en línea.
+                    let Ops::Text(l) = &mut l else { continue };
+                    let b = l.b;
                     let mut d = vec![];
                     loop {
                         match l.obj() {
