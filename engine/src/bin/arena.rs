@@ -6,7 +6,7 @@ use colibri::raster::IRect;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::time::Instant;
 
 struct Disk(File, u64);
@@ -31,11 +31,27 @@ fn open(p: &str) -> Option<Doc> {
     Doc::open(Box::new(Disk(f, n)), b"").ok()
 }
 /// Tope de memoria: un archivo malicioso acaba en un error limpio, no con la máquina de rodillas.
-const MAX_MEM: usize = 16 << 30;
+const MAX_MEM: isize = 16 << 30;
 /// Tope de tiempo por página, con el mismo fin.
 const MAX_TIME: u64 = 42;
 struct Capped;
-static HELD: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicIsize = AtomicIsize::new(0);
+/// Lo que cada hilo tiene pedido sin haberlo sumado aún: con una sola cuenta, los hilos se pasarían
+/// el tiempo quitándosela unos a otros.
+const LOT: isize = 1 << 20;
+thread_local!(static OWN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
+/// Suma `n` bytes. False si se pasa del tope.
+#[inline]
+fn count(n: isize) -> bool {
+    let due = OWN.try_with(|o| {
+        let v = o.get() + n;
+        let small = v.abs() < LOT;
+        o.set(if small { v } else { 0 });
+        if small { 0 } else { v }
+    });
+    let v = due.unwrap_or(n);
+    v == 0 || HELD.fetch_add(v, Ordering::Relaxed) + v <= MAX_MEM
+}
 static LAST: AtomicUsize = AtomicUsize::new(0);
 extern "C" {
     fn _exit(c: i32) -> !;
@@ -75,19 +91,19 @@ fn give_up(why: &[u8]) -> ! {
 }
 unsafe impl GlobalAlloc for Capped {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if HELD.fetch_add(l.size(), Ordering::Relaxed) + l.size() > MAX_MEM {
+        if !count(l.size() as isize) {
             give_up(b"demasiada memoria");
         }
         System.alloc(l)
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        if HELD.fetch_add(l.size(), Ordering::Relaxed) + l.size() > MAX_MEM {
+        if !count(l.size() as isize) {
             give_up(b"demasiada memoria");
         }
         System.alloc_zeroed(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        HELD.fetch_sub(l.size(), Ordering::Relaxed);
+        count(-(l.size() as isize));
         System.dealloc(p, l)
     }
 }

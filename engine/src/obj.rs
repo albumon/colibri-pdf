@@ -524,6 +524,12 @@ impl<'a> Lexer<'a> {
     }
     fn string(&mut self) -> Vec<u8> {
         self.p += 1;
+        // Lo normal: sin paréntesis dentro ni nada que traducir.
+        let b = &self.b[self.p.min(self.b.len())..];
+        if let Some(n) = b.iter().position(|c| matches!(c, b'(' | b')' | b'\\' | b'\r')).filter(|n| b[*n] == b')') {
+            self.p += n + 1;
+            return b[..n].to_vec();
+        }
         let mut o = Vec::new();
         let mut depth = 1;
         while let Some(c) = self.peek() {
