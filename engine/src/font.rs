@@ -53,6 +53,8 @@ pub struct Font {
     /// Negrita o cursiva sintética sobre la fuente de reserva.
     cache: RefCell<HashMap<u32, Rc<Glyph>>>,
     rev: RefCell<Option<HashMap<u32, u32>>>,
+    /// Texto de cada código ya visto.
+    letters: RefCell<HashMap<u32, Option<Rc<crate::text::Letter>>>>,
 }
 
 pub struct Char {
@@ -132,6 +134,7 @@ impl Font {
             mono,
             cache: Default::default(),
             rev: Default::default(),
+            letters: Default::default(),
         };
         if let o @ Obj::Stream(_) = doc.get(d, "ToUnicode") {
             f.touni = CMap::load(doc, &o);
@@ -356,6 +359,15 @@ impl Font {
             };
             f(Char { code, cid, w, v, space: n == 1 && code == 32 });
         }
+    }
+    /// Texto limpio de un código, compartido entre apariciones.
+    pub fn letter(&self, c: &Char) -> Option<Rc<crate::text::Letter>> {
+        if let Some(l) = self.letters.borrow().get(&c.code) {
+            return l.clone();
+        }
+        let l = self.unicode(c).and_then(|s| crate::text::Letter::new(&s)).map(Rc::new);
+        self.letters.borrow_mut().insert(c.code, l.clone());
+        l
     }
     pub fn unicode(&self, c: &Char) -> Option<String> {
         if let Some(s) = self.touni.uni(c.code) {
