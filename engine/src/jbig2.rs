@@ -716,6 +716,10 @@ fn patdict(b: &[u8]) -> Option<Vec<Rc<Bm>>> {
     let mut r = Rd::new(b);
     let f = r.u(1)?;
     let (pw, ph, max) = (r.u(1)?, r.u(1)?, r.u(4)?);
+    // Con patrones de ancho cero, el ancho total no limita cuántos dice que hay.
+    if pw == 0 || ph == 0 {
+        return None;
+    }
     let w = (max + 1).checked_mul(pw)?;
     let tpl = f >> 1 & 3;
     let bm = if f & 1 == 1 {

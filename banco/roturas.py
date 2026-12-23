@@ -47,6 +47,7 @@ C["imagen_enorme"] = pag(b"/I Do", b"/XObject<</I 5 0 R>>", {5: fl(b"x" * 99, b"
 C["imagen_corta"] = pag(b"200 0 0 200 0 0 cm /I Do", b"/XObject<</I 5 0 R>>", {5: fl(b"x" * 99, b"/Subtype/Image/Width 30000/Height 30000/ColorSpace/DeviceRGB/BitsPerComponent 8", True)})
 for f in ["DCTDecode", "JPXDecode", "JBIG2Decode", "CCITTFaxDecode", "LZWDecode", "RunLengthDecode", "ASCII85Decode"]:
     C["filtro_" + f] = pag(b"200 0 0 200 0 0 cm /I Do", b"/XObject<</I 5 0 R>>", {5: fl(random.Random(f).randbytes(5000), b"/Subtype/Image/Width 65000/Height 65000/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/" + f.encode())})
+C["jbig2_patrones"] = pag(b"200 0 0 200 0 0 cm /I Do", b"/XObject<</I 5 0 R>>", {5: fl(bytes([0, 0, 0, 0, 16, 0, 1, 0, 0, 0, 7, 0, 0, 1, 199, 255, 255, 255]), b"/Subtype/Image/Width 99/Height 99/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode")})
 C["numeros"] = pag(b"99999999999999999999999999999999 -9999999999999999999999 1e999 -.-.-5 re f 1e308 1e308 m 1e308 -1e308 l 1e-308 0 0 1e308 0 0 cm S NaN inf nan re f 2147483648 w -2147483649 0 m 4294967296 9 l S")
 C["guion_nulo"] = pag(b"[0 0] 0 d 0 0 m 200 200 l S [1e-30] 0 d 0 0 m 200 200 l S [1e-9 1e-9] 1e30 d 0 0 m 1e9 200 l S")
 C["caja"] = pag(b"0 0 9 9 re f", caja=b"0 0 1e30 1e-30"); C["caja_inv"] = pag(b"0 0 9 9 re f", caja=b"900 900 -900 -900")
