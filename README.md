@@ -45,6 +45,17 @@ De dónde sale la velocidad:
 - Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
 
+## Novedades de la 1.2.2
+
+- El relleno y el trazo de una misma orden, con transparencia, se dibujan como un solo objeto.
+- Las tablas de Huffman de JBIG2 admiten miles de símbolos.
+- Las imágenes enormes con paleta se reducen promediando los colores, no sus números.
+- Los guiones miden lo que deben aunque la página escale distinto en horizontal y en vertical.
+- Los grupos de transparencia no aislados tienen en cuenta las mezclas de los formularios que llevan dentro.
+- Las mallas de color ya no dejan puntos claros en los bordes de los triángulos.
+- Los grosores descomunales, los glifos compuestos en cadena y los flujos de objetos encadenados tienen tope.
+- Las páginas con muchísimo contenido tardan bastante menos en la versión nativa: un plano de 553 MB pasa de 5,9 s a 3,4 s.
+
 ## Novedades de la 1.2.1
 
 - Las imágenes de más de 536 millones de píxeles se dibujan también si llevan filtros PNG.
