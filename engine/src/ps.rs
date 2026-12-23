@@ -57,6 +57,8 @@ enum Op {
     Narrow, Widen,
     /// (a·b + k2 + c) mod k, todo en 32 bits.
     PolyMod,
+    /// ((a·b + k2) xor c) mod k3, en 32 bits, con k3 potencia de dos.
+    PolyXor,
 }
 /// Operando: registro, o constante si vale `K`.
 const K: u16 = u16::MAX;
@@ -140,7 +142,7 @@ fn b2f(b: bool) -> f64 {
 fn scalar(op: Op, a: f64, b: f64) -> f64 {
     let (x, y) = (a as i64, b as i64);
     match op {
-        Op::Copy | Op::Narrow | Op::Widen | Op::PolyMod | Op::Sel | Op::SelNot | Op::If | Op::Else | Op::MulAdd | Op::AddMod | Op::Norm => a,
+        Op::Copy | Op::Narrow | Op::Widen | Op::PolyMod | Op::PolyXor | Op::Sel | Op::SelNot | Op::If | Op::Else | Op::MulAdd | Op::AddMod | Op::Norm => a,
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
@@ -231,6 +233,17 @@ impl Comp {
             (Op::Or, x, V::K(0.)) | (Op::Or, V::K(0.), x) if self.fact(x).boolean => return x,
             _ => {}
         }
+        // Quedarse con los k bits bajos de un entero no negativo es su resto entre 2^k.
+        if op == Op::And {
+            for (x, m) in [(a, b), (b, a)] {
+                let f = self.fact(x);
+                if let V::K(m) = m {
+                    if f.int && f.pos && f.top.0 < 9e15 && (1. ..=4e15).contains(&m) && m.fract() == 0. && (m as u64 + 1).is_power_of_two() {
+                        return self.emit(Op::Mod, x, V::K(m + 1.));
+                    }
+                }
+            }
+        }
         // Formas canónicas para reconocer cálculos repetidos.
         let (op, a, b) = match op {
             Op::Gt => (Op::Lt, b, a),
@@ -255,7 +268,7 @@ impl Comp {
             Op::Mod | Op::ModPos | Op::Idiv => Facts { int: true, pos: pos2, ..Facts::default() },
             Op::Sqrt => Facts { pos: true, ..Facts::default() },
             Op::Eq | Op::Ne | Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::NotB => Facts { int: true, pos: true, boolean: true, ..Facts::default() },
-            Op::And | Op::Or | Op::Xor => Facts { int: true, pos: fa.boolean && fb.boolean, boolean: fa.boolean && fb.boolean, ..Facts::default() },
+            Op::And | Op::Or | Op::Xor => Facts { int: true, pos: pos2, boolean: fa.boolean && fb.boolean, ..Facts::default() },
             Op::NotI | Op::Shift => Facts { int: true, ..Facts::default() },
             _ => Facts::default(),
         };
@@ -265,8 +278,12 @@ impl Comp {
             Op::Mul => ta * tb,
             Op::Neg | Op::Copy | Op::Abs | Op::Trunc => ta,
             Op::Floor | Op::Ceil | Op::Round => ta + 1.,
-            Op::Mod | Op::ModPos => ta.min(tb),
+            // El resto de enteros es menor que el divisor.
+            Op::Mod | Op::ModPos => ta.min((tb - 1.).max(0.)),
             _ if f.boolean => 1.,
+            Op::And if pos2 => ta.min(tb),
+            // Sin bits por encima del más alto de los dos.
+            Op::Or | Op::Xor if pos2 && ta.max(tb) < 4e15 => ((ta.max(tb) as u64 + 1).next_power_of_two() - 1) as f64,
             _ => f64::INFINITY,
         });
         // NaN (cero por infinito) no es cota de nada.
@@ -566,8 +583,10 @@ impl Comp {
             x.half = match x.op {
                 Op::Abs | Op::Neg => small(x.a),
                 Op::Add | Op::Sub | Op::Mul => small(x.a) && small(x.b) && small(V::R(x.d)),
-                // Margen para que la corrección del cociente también quepa.
-                Op::ModPos => small(x.a) && matches!(x.b, V::K(k) if k >= 2. && k + self.fact(x.a).top.0 < EXACT),
+                Op::And | Op::Or | Op::Xor => small(x.a) && small(x.b) && small(V::R(x.d)),
+                // Margen para que la corrección del cociente también quepa. Con potencias de dos el
+                // cociente es exacto y no hace falta.
+                Op::ModPos => small(x.a) && matches!(x.b, V::K(k) if k >= 2. && k < EXACT && (k + self.fact(x.a).top.0 < EXACT || (k as u32).is_power_of_two())),
                 _ => false,
             };
         }
@@ -732,7 +751,7 @@ impl Comp {
             if x.op == Op::MulAdd && a == K && b == K {
                 return None;
             }
-            if x.op == Op::PolyMod {
+            if matches!(x.op, Op::PolyMod | Op::PolyXor) {
                 k2 = x.ks.0;
             }
             o.push(Ins { op: x.op, d, a, b, c, to: x.to, k, k2, k3: x.ks.1, half: x.half });
@@ -833,6 +852,22 @@ impl Comp {
             keep[i - 1] = false;
             let x = &mut o[i];
             (x.op, x.a, x.b, x.c, x.ks) = (Op::PolyMod, a, b, c, (k, m));
+        }
+        // Lo mismo con xor en lugar de la suma.
+        for i in 2..o.len() {
+            let (p, q, x) = (&o[i - 2], &o[i - 1], &o[i]);
+            if !keep[i - 2] || !keep[i - 1] || ![p, q, x].iter().all(|x| x.half) || (p.op, q.op, x.op) != (Op::MulAdd, Op::Xor, Op::ModPos) || x.a != V::R(q.d) || uses[p.d as usize] != 1 || uses[q.d as usize] != 1 {
+                continue;
+            }
+            let c = if q.a == V::R(p.d) { q.b } else if q.b == V::R(p.d) { q.a } else { continue };
+            let (V::K(k), V::K(m)) = (p.c, x.b) else { continue };
+            if !matches!(c, V::R(_)) || c == V::R(p.d) || !(self.fact(c).top.0 < LOW23 as f64) || !(m < LOW23 as f64) || !(m as u32).is_power_of_two() {
+                continue;
+            }
+            let (a, b) = if matches!(p.a, V::K(_)) { (p.b, p.a) } else { (p.a, p.b) };
+            (keep[i - 2], keep[i - 1]) = (false, false);
+            let x = &mut o[i];
+            (x.op, x.a, x.b, x.c, x.ks) = (Op::PolyXor, a, b, c, (k, m));
         }
         let mut k = keep.into_iter();
         o.retain(|_| k.next().unwrap());
@@ -1072,6 +1107,10 @@ fn half(r: &mut [Lane], x: &Ins) {
         Op::Add => bin!(|a: f32, b: f32| a + b),
         Op::Sub => bin!(|a: f32, b: f32| a - b),
         Op::Mul => bin!(|a: f32, b: f32| a * b),
+        // Caben de sobra en 32 bits, también los negativos.
+        Op::And => bin!(|a: f32, b: f32| (a as i32 & b as i32) as f32),
+        Op::Or => bin!(|a: f32, b: f32| (a as i32 | b as i32) as f32),
+        Op::Xor => bin!(|a: f32, b: f32| (a as i32 ^ b as i32) as f32),
         Op::Abs | Op::Neg => {
             let (a, d) = two(r, x.a, x.d);
             let (a, d) = (a.small(), d.small_mut());
@@ -1133,8 +1172,39 @@ fn half(r: &mut [Lane], x: &Ins) {
                 }
             }
         }
+        Op::PolyXor => {
+            assert!(x.c != x.d && (x.c as usize) < r.len());
+            // Seguro: registro válido y distinto del destino.
+            let c = unsafe { &*r.as_ptr().add(x.c as usize) }.small();
+            let (e, m) = (x.k2 as f32, x.k3 as f32);
+            let (q, low) = (1. / m, m as u32 - 1);
+            if x.b == K || x.a == K {
+                let k = x.k as f32;
+                let (a, d) = two(r, if x.b == K { x.a } else { x.b }, x.d);
+                let (a, d) = (a.small(), d.small_mut());
+                for i in 0..N {
+                    d[i] = xor_low(a[i] * k + e, c[i], m, q, low);
+                }
+            } else {
+                let (a, b, d) = three(r, x.a, x.b, x.d);
+                let (a, b, d) = (a.small(), b.small(), d.small_mut());
+                for i in 0..N {
+                    d[i] = xor_low(a[i] * b[i] + e, c[i], m, q, low);
+                }
+            }
+        }
         _ => unreachable!("operación sin versión de 32 bits"),
     }
+}
+/// 2^23: sumado a un entero menor, sus bits quedan tal cual en la mantisa.
+const LOW23: f32 = 8_388_608.;
+/// (a xor c) mod m, con m = low + 1 potencia de dos, c < 2^23 y a < 2^24.
+#[inline(always)]
+fn xor_low(a: f32, c: f32, m: f32, inv: f32, low: u32) -> f32 {
+    // Con potencias de dos el cociente y el resto son exactos.
+    let a = a - (a * inv).trunc() * m;
+    let b = ((a + LOW23).to_bits() ^ (c + LOW23).to_bits()) & low;
+    f32::from_bits(b | LOW23.to_bits()) - LOW23
 }
 /// Como `mod_pos`, con a + k < 2^24: el cociente falla en una unidad como mucho.
 #[inline(always)]
@@ -1243,6 +1313,28 @@ mod tests {
         }
         // Un dominio que no cabe no se estrecha.
         assert_eq!(same_in("{ cvi exch cvi 3 mul exch 5 mul add 7 mul 9 add 11 mul 2 div }", 2, 1, &[0., 1e8, 0., 1e8]), 0);
+        // Operaciones de bits, solas y mezcladas con restos entre potencias de dos y otros módulos.
+        for _ in 0..200 {
+            let mut p = String::from("{ cvi exch cvi exch ");
+            for _ in 0..30 {
+                let (k, c, m) = (rnd(4096), rnd(4096), 1u64 << (1 + rnd(12)));
+                let mix = ["add", "xor", "or", "and"][rnd(4) as usize];
+                let cut = if rnd(2) == 0 { format!("{m} mod") } else { format!("{} and", m - 1) };
+                match rnd(4) {
+                    0 => p.push_str(&format!("dup dup mul {k} add 3 -1 roll {mix} {cut} ")),
+                    1 => p.push_str(&format!("dup {c} mul {k} add 3 -1 roll {mix} {cut} ")),
+                    2 => p.push_str(&format!("exch {c} {mix} {} mod ", 2 + k)),
+                    _ => p.push_str("2 copy sub abs 3 1 roll pop exch "),
+                }
+            }
+            p.push('}');
+            assert!(same_in(&p, 2, 2, &[0., 1000., 0., 1000.]) > 0, "sin instrucciones de 32 bits: {p}");
+            same_in(&p, 2, 2, &[-3e6, 3e6, -3e6, 3e6]);
+        }
+        for m in ["4095 and", "4094 and", "1 and", "0 and", "-1 and", "xor", "or", "and", "1000 xor"] {
+            same_in(&format!("{{ cvi exch cvi 3 mul 2 copy {m} }}"), 2, 1, &[-1000., 1000., -1000., 1000.]);
+            same_in(&format!("{{ cvi exch cvi 3 mul 2 copy {m} }}"), 2, 1, &[0., 5e6, 0., 5e6]);
+        }
         // Negativos: el resto conserva el signo y no entra por el camino de los positivos.
         same_in("{ cvi 7 mul 3 sub 13 mod exch cvi 5 mul 1 add 17 mod }", 2, 2, &[-1000., 1000., -1000., 1000.]);
     }
