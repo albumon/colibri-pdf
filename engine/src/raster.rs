@@ -123,6 +123,7 @@ pub struct Raster {
     /// Lo que mide aquí un píxel de la página, que es hasta donde se engordan las líneas finas: más
     /// de 1 en lo que luego se va a reducir; 0 para dejar siempre el grosor real.
     pub pixel: f64,
+    pub unseen: Unseen,
     /// Aristas apartadas para `dense`, cuando la hay.
     far: Vec<Edge>,
     dense: bool,
@@ -152,7 +153,7 @@ const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., unseen: Unseen::NONE, far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -496,6 +497,33 @@ pub fn flatten(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t
     f(p3.0, p3.1);
 }
 
+/// Superficie con signo que encierra el trazado; los agujeros, que giran al revés, restan.
+pub fn area(p: &[Seg]) -> f64 {
+    let (mut a, mut at, mut start) = (0., (0., 0.), (0., 0.));
+    let mut to = |at: &mut (f64, f64), q: (f64, f64)| {
+        a += at.0 * q.1 - at.1 * q.0;
+        *at = q;
+    };
+    for g in p {
+        match *g {
+            Seg::M(x, y) => {
+                to(&mut at, start);
+                (at, start) = ((x, y), (x, y));
+            }
+            Seg::L(x, y) => to(&mut at, (x, y)),
+            Seg::C(x1, y1, x2, y2, x3, y3) => flatten(at, (x1, y1), (x2, y2), (x3, y3), 1e-3, |x, y| to(&mut at, (x, y))),
+            Seg::Z => to(&mut at, start),
+            Seg::R(x, y, w, h) => {
+                to(&mut at, start);
+                corners(x, y, w, h).into_iter().enumerate().for_each(|(i, c)| if i == 0 { (at, start) = (c, c) } else { to(&mut at, c) });
+                to(&mut at, start);
+            }
+        }
+    }
+    to(&mut at, start);
+    a / 2.
+}
+
 #[derive(Clone, Debug)]
 pub struct Stroke {
     pub width: f64,
@@ -512,26 +540,26 @@ const SPARSE: (f64, f64) = (1., 1.5);
 /// Cuánto engordar hacia un píxel las líneas más finas que él: 1, del todo; 0, nada. Una línea suelta
 /// necesita el píxel para verse; en un trazado tan apretado que las líneas ya se pisan, engordarlas
 /// solo lo convierte en una mancha.
-fn plump(p: &[Seg], m: &Mat, pixel: f64) -> f64 {
-    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    let (mut len, mut at, mut start) = (0., (0., 0.), (0., 0.));
-    let far = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+fn plump(p: &[Seg], m: &Mat, pixel: f64, unseen: &Unseen) -> f64 {
+    // La caja, en espacio de usuario: sale la misma aunque cada franja de la página se salte lo suyo.
+    let mut b = unseen.b;
+    let (mut len, mut at, mut start) = (unseen.len * m.scale(), (0., 0.), (0., 0.));
+    let far = |a: (f64, f64), b: (f64, f64)| {
+        let d = (b.0 - a.0, b.1 - a.1);
+        ((d.0 * m.0[0] + d.1 * m.0[2]).powi(2) + (d.0 * m.0[1] + d.1 * m.0[3]).powi(2)).sqrt()
+    };
     let mut put = |q: (f64, f64)| b = [b[0].min(q.0), b[1].min(q.1), b[2].max(q.0), b[3].max(q.1)];
     for g in p {
         match *g {
-            Seg::M(x, y) => {
-                at = m.pt(x, y);
-                start = at;
-            }
+            Seg::M(x, y) => (at, start) = ((x, y), (x, y)),
             Seg::L(x, y) => {
-                let q = m.pt(x, y);
                 put(at);
-                put(q);
-                len += far(at, q);
-                at = q;
+                put((x, y));
+                len += far(at, (x, y));
+                at = (x, y);
             }
             Seg::C(a, b, c, d, e, f) => {
-                let (u, v, q) = (m.pt(a, b), m.pt(c, d), m.pt(e, f));
+                let (u, v, q) = ((a, b), (c, d), (e, f));
                 [at, u, v, q].into_iter().for_each(&mut put);
                 // Entre la cuerda y el polígono de control.
                 len += (far(at, q) + far(at, u) + far(u, v) + far(v, q)) / 2.;
@@ -542,17 +570,33 @@ fn plump(p: &[Seg], m: &Mat, pixel: f64) -> f64 {
                 at = start;
             }
             Seg::R(x, y, w, h) => {
-                let c = corners(x, y, w, h).map(|c| m.pt(c.0, c.1));
+                let c = corners(x, y, w, h);
                 c.into_iter().for_each(&mut put);
                 len += 2. * (far(c[0], c[1]) + far(c[1], c[2]));
-                at = c[0];
-                start = at;
+                (at, start) = (c[0], c[0]);
             }
         }
     }
     // Veces que las líneas, con un píxel de grosor, taparían la caja del trazado.
-    let cover = len * pixel / ((b[2] - b[0] + pixel) * (b[3] - b[1] + pixel));
+    let (w, h) = ((b[2] - b[0]) * m.0[0].hypot(m.0[1]), (b[3] - b[1]) * m.0[2].hypot(m.0[3]));
+    let cover = len * pixel / ((w + pixel) * (h + pixel));
     ((SPARSE.1 - cover) / (SPARSE.1 - SPARSE.0)).clamp(0., 1.)
+}
+
+/// Lo que un trazado tenía fuera de la vista y no se ha llegado a leer: longitud y caja, en espacio de
+/// usuario.
+#[derive(Clone, Copy)]
+pub struct Unseen {
+    pub len: f64,
+    pub b: [f64; 4],
+}
+impl Unseen {
+    pub const NONE: Unseen = Unseen { len: 0., b: [f64::MAX, f64::MAX, f64::MIN, f64::MIN] };
+    pub fn add(&mut self, b: [f64; 4], len: f64) {
+        self.len += len;
+        let o = &mut self.b;
+        *o = [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])];
+    }
 }
 
 /// Convierte el trazo en piezas convexas y las acumula en el rasterizador.
@@ -563,7 +607,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     // Grosor en píxeles, con el mínimo ya aplicado.
     let one = rs.pixel;
     let slim = st.width * sc.min(m.0[0].hypot(m.0[1])).min(m.0[2].hypot(m.0[3])) < one;
-    let fat = if !slim || st.width == 0. { 1. } else { plump(p, m, one) };
+    let fat = if !slim || st.width == 0. { 1. } else { plump(p, m, one, &rs.unseen) };
     let px = |w: f64| if w < one { w + (one - w) * fat } else { w };
     // Los guiones se miden siempre en espacio de usuario, aunque el grosor vaya en píxeles.
     let mut thin = None;
@@ -832,12 +876,99 @@ fn circle(rs: &mut Raster, c: (f64, f64), r: f64, m: &Mat, tol: f64) {
     rs.poly_pts = v;
 }
 
+/// El borde de un polígono convexo sencillo es el anillo entre otros dos: uno por fuera y otro por
+/// dentro. Con dos líneas por lado basta, en vez de una pieza por lado y otra por esquina. Devuelve
+/// false, sin pintar nada, si no es el caso.
+fn ring(rs: &mut Raster, p: &[(f64, f64)], m: &Mat, st: &Stroke, hw: f64, tol: f64) -> bool {
+    const MAX: usize = 12;
+    let n = p.len() - 1;
+    if !(3..=MAX).contains(&n) {
+        return false;
+    }
+    let mut d = [(0., 0., 0.); MAX];
+    for i in 0..n {
+        let (x, y) = (p[i + 1].0 - p[i].0, p[i + 1].1 - p[i].1);
+        let l = (x * x + y * y).sqrt();
+        if !(l > 0.) {
+            return false;
+        }
+        d[i] = (x / l, y / l, l);
+    }
+    // Todas las esquinas giran hacia el mismo lado y en total dan una sola vuelta.
+    let (mut side, mut flips) = (0., 0);
+    let mut turn = [(0., 0.); MAX];
+    for i in 0..n {
+        let (a, b) = (d[(i + n - 1) % n], d[i]);
+        let (cr, dt) = (a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1);
+        if cr.abs() > 1e-6 {
+            if side == 0. {
+                side = cr.signum();
+            } else if side != cr.signum() {
+                return false;
+            }
+        } else if dt < 0. {
+            return false;
+        }
+        flips += ((a.0 >= 0.) != (b.0 >= 0.)) as u32;
+        turn[i] = (cr.abs() / (1. + dt), dt);
+    }
+    // Por dentro, a cada lado le tiene que quedar algo.
+    if side == 0. || flips > 2 || (0..n).any(|i| d[i].2 <= hw * (turn[i].0 + turn[(i + 1) % n].0)) {
+        return false;
+    }
+    // Paso de los arcos: coseno de uno y de dos.
+    let step = 2. * (1. - (tol / hw).min(0.9)).powi(2) - 1.;
+    let twice = if step > 0. { 2. * step * step - 1. } else { -1. };
+    let (mut o, mut k) = ([(0., 0.); 3 * MAX], 0);
+    let mut inn = [(0., 0.); MAX];
+    for i in 0..n {
+        let (a, b, c, dt) = (d[(i + n - 1) % n], d[i], p[i], turn[i].1);
+        // Normales hacia fuera de los dos lados, ya con el grosor.
+        let (u, v) = ((a.1 * side * hw, -a.0 * side * hw), (b.1 * side * hw, -b.0 * side * hw));
+        let mid = |f: f64| (c.0 + (u.0 + v.0) * f, c.1 + (u.1 + v.1) * f);
+        let tip = 1. / (1. + dt);
+        inn[i] = m.pt(mid(-tip).0, mid(-tip).1);
+        let mut put = |q: (f64, f64)| {
+            o[k] = m.pt(q.0, q.1);
+            k += 1;
+        };
+        let sharp = st.join == 0 && ((1. + dt) / 2.).sqrt() * st.miter >= 1.;
+        if turn[i].0 < 1e-6 || sharp {
+            put(mid(tip));
+            continue;
+        }
+        put((c.0 + u.0, c.1 + u.1));
+        if st.join == 1 && dt < step && (dt < 0.95 || hw > tol * 40.) {
+            if dt < twice {
+                return false;
+            }
+            put(mid(1. / (2. + 2. * dt).sqrt()));
+        }
+        put((c.0 + v.0, c.1 + v.1));
+    }
+    // El de fuera suma, como todas las piezas de un trazo, y el de dentro resta.
+    let o = &o[..k];
+    let area: f64 = (0..k).map(|i| o[i].0 * o[(i + 1) % k].1 - o[i].1 * o[(i + 1) % k].0).sum();
+    let mut go = |q: &[(f64, f64)], fwd: bool| {
+        for i in 0..q.len() {
+            let (a, b) = (q[i], q[(i + 1) % q.len()]);
+            let (a, b) = if fwd { (a, b) } else { (b, a) };
+            rs.line(a.0, a.1, b.0, b.1);
+        }
+    };
+    go(o, area > 0.);
+    go(&inn[..n], area <= 0.);
+    true
+}
 #[allow(clippy::too_many_arguments)]
 fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke, hw: f64, tol: f64, vis: &Option<[f64; 4]>) {
+    if closed && ring(rs, p, m, st, hw, tol) {
+        return;
+    }
     let n = p.len() - 1;
     let dir = |i: usize| {
         let (a, b) = (p[i], p[i + 1]);
-        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        let l = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
         if l == 0. { (1., 0.) } else { ((b.0 - a.0) / l, (b.1 - a.1) / l) }
     };
     let out = |a: (f64, f64), b: (f64, f64)| {
@@ -945,6 +1076,54 @@ mod tests {
             let mut s = Sum(0);
             rs.sweep(false, &mut s);
             assert!(s.0 == 1600, "{w}: {}", s.0);
+        }
+    }
+    /// El borde de un polígono convexo sale igual con el anillo que pieza a pieza (que es como va si
+    /// tiene demasiados lados: aquí, los mismos partidos en trozos).
+    #[test]
+    fn anillo_igual_que_por_piezas() {
+        struct Px(Vec<u8>);
+        impl Sink for Px {
+            fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+                self.0[(y * 60 + x0) as usize..(y * 60 + x1) as usize].fill(a);
+            }
+        }
+        let shapes: [&[(f64, f64)]; 4] = [
+            &[(10., 10.), (50., 10.), (50., 45.), (10., 45.)],
+            &[(10., 45.), (50., 45.), (50., 10.), (10., 10.)],
+            &[(12., 14.), (45., 9.), (52., 40.), (30., 52.), (9., 35.)],
+            &[(10., 10.), (50., 12.), (14., 50.)],
+        ];
+        for (k, p) in shapes.iter().enumerate() {
+            for join in 0..3 {
+                for w in [0.6, 3., 9.] {
+                    for m in [Mat::ID, Mat([0.8, 0.3, -0.3, 0.8, 12., -2.]), Mat([-0.9, 0., 0., 0.9, 58., 2.])] {
+                        let draw = |parts: usize| {
+                            let mut q = vec![];
+                            for i in 0..p.len() {
+                                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                                for j in 0..parts {
+                                    let t = j as f64 / parts as f64;
+                                    let c = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                                    q.push(if q.is_empty() { Seg::M(c.0, c.1) } else { Seg::L(c.0, c.1) });
+                                }
+                            }
+                            q.push(Seg::Z);
+                            let mut rs = Raster::new();
+                            rs.begin(IRect::new(0, 0, 60, 60));
+                            stroke(&mut rs, &q, &m, &Stroke { width: w, cap: 0, join, miter: 10., dash: vec![], phase: 0. });
+                            let mut o = Px(vec![0; 3600]);
+                            rs.sweep(false, &mut o);
+                            o.0
+                        };
+                        let (a, b) = (draw(1), draw(5));
+                        // En las esquinas las piezas se pisan y suman algo de más.
+                        let far = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+                        assert!(far <= 6 * p.len(), "figura {k}, unión {join}, grosor {w}: {far}");
+                        assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) < 90), "figura {k}, unión {join}, grosor {w}");
+                    }
+                }
+            }
         }
     }
     /// Trazos de longitud cero: un disco con remates redondos y nada con los demás.
