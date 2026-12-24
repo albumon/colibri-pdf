@@ -1230,7 +1230,13 @@ impl<'a> Render<'a> {
         } else {
             // Celda única a resolución de dispositivo, muestreada con módulo. Las diminutas y
             // las que llevan otros mosaicos dentro se pintan más grandes, y cada píxel promedia la zona exacta que cubre.
-            let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c };
+            // Las giradas se pintan a cuatro veces su tamaño (menos si la celda es enorme) y cada píxel
+            // promedia 16 muestras: con una sola, los bordes de la celda saldrían dentados.
+            let turned = !fine && (pm.0[1].abs() > 1e-9 || pm.0[2].abs() > 1e-9);
+            // Un mosaico dentro de otro ya ampliado no se amplía otra vez.
+            let more = if self.rs.pixel > 0. { 4. / self.rs.pixel } else { 1. };
+            let k = if turned { more.min((4e6 / (cw * ch)).sqrt()).clamp(1., 4.) } else { 1. };
+            let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c * k };
             let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
             let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
             let hit = if s.id.0 > 0 { self.c.cells.borrow().get(&key).cloned() } else { None };
@@ -1262,9 +1268,7 @@ impl<'a> Render<'a> {
                 Some(l) => l,
                 None => {
                     let ex = self.rs.pixel;
-                    if fine {
-                        self.rs.pixel = 0.;
-                    }
+                    self.rs.pixel *= if fine { 0. } else { k };
                     let shape = std::mem::replace(&mut self.shape, false);
                     let l = cell_of(self);
                     self.shape = shape;
@@ -1302,6 +1306,29 @@ impl<'a> Render<'a> {
                     for (i, p) in o.iter_mut().enumerate() {
                         let u = u + du * i as f64;
                         *p = l.mean(u.min(u + du), v0, u.max(u + du), v1);
+                    }
+                    return;
+                }
+                if turned {
+                    // Posición dentro de la celda en 32 bits: dar la vuelta sale gratis.
+                    let turn = |v: f64, m: f64| ((v / m).rem_euclid(1.) * 4294967296.) as u64 as u32;
+                    let d: [(u32, u32); 16] = std::array::from_fn(|k| {
+                        let (a, b) = ((k % 4) as f64 / 4. + 0.125, (k / 4) as f64 / 4. + 0.125);
+                        (turn(a * q.0[0] + b * q.0[2], wf), turn(a * q.0[1] + b * q.0[3], hf))
+                    });
+                    let (u, v) = q.pt(x0 as f64, y as f64);
+                    let (mut u, mut v) = (turn(u, wf), turn(v, hf));
+                    let (du, dv) = (turn(q.0[0], wf), turn(q.0[1], hf));
+                    let at = |v: u32, m: i32| (v as u64 * m as u64 >> 32) as usize;
+                    for p in o.iter_mut() {
+                        let (mut rb, mut ag) = (0x80008, 0x80008);
+                        for (a, b) in &d {
+                            let c = l.px[at(v.wrapping_add(*b), h) * w as usize + at(u.wrapping_add(*a), w)];
+                            rb += c & 0xff00ff;
+                            ag += c >> 8 & 0xff00ff;
+                        }
+                        *p = (rb >> 4 & 0xff00ff) | (ag << 4 & 0xff00ff00);
+                        (u, v) = (u.wrapping_add(du), v.wrapping_add(dv));
                     }
                     return;
                 }
