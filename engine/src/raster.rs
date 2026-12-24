@@ -144,9 +144,10 @@ struct Edge {
 }
 /// Cruces por píxel, de media, a partir de los cuales un relleno se muestrea.
 const DENSE: f64 = 8.;
-/// Muestras por píxel del relleno denso: líneas y puntos por línea.
+/// Muestras por píxel del relleno denso: líneas y puntos por línea. Los puntos salen casi gratis: solo
+/// cuestan al sumar cada línea, no por arista.
 const SY: usize = 8;
-const SX: usize = 32;
+const SX: usize = 128;
 
 const TOL: f64 = 0.1;
 

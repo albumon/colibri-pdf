@@ -46,3 +46,20 @@ fn las_lineas_finas_solo_engordan_si_estan_sueltas() {
     let p = draw(40, 40, &format!(".1 w {c} S"), "", &[]);
     assert!((mean(&p) - 204.).abs() < 6., "{}", mean(&p));
 }
+
+/// Un relleno de miles de agujas finísimas da el tono de lo que cubren, sin grano.
+#[test]
+fn las_agujas_apretadas_dan_un_tono_liso() {
+    // 200 agujas de 0,0025 de ancho por píxel, cada una con su inclinación y en su sitio al azar.
+    let mut r = 1u64;
+    let mut rnd = || {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (r >> 40) as f64 / (1u64 << 24) as f64
+    };
+    let c: String = (0..40_000).map(|i| { let (x, d) = (i as f64 * 0.005 + rnd() * 0.0025, rnd() * 0.002); format!("{x:.4} 0 m {:.4} 40 l {:.4} 40 l {:.4} 0 l h ", x + d, x + d + 0.0025, x + 0.0025) }).collect();
+    let p = draw(200, 40, &format!("{c} f"), "", &[]);
+    let v: Vec<f64> = (10..30).flat_map(|y| (10..190).map(move |x| y * 200 + x)).map(|i| p[i][0] as f64).collect();
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+    assert!((mean - 127.5).abs() < 2. && sd < 3., "{mean} {sd}");
+}
