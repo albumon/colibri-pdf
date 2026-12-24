@@ -382,7 +382,7 @@ pub fn feed(d: &Doc, page: usize, tx: std::sync::mpsc::SyncSender<Vec<u8>>) {
     let Some(p) = d.page(page) else { return };
     let one = |o: &Obj| {
         if let Obj::Stream(s) = d.resolve(o) {
-            d.data_chunks(&s, &mut |b| tx.send(b.to_vec()).is_ok());
+            d.data_chunks(&s, &mut |b| b.chunks(1 << 20).all(|b| tx.send(b.to_vec()).is_ok()));
             let _ = tx.send(vec![b'\n']);
         }
     };

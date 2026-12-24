@@ -2,6 +2,8 @@
 use crate::obj::*;
 
 // ---------- Inflate ----------
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gang;
 /// Entradas de las tablas de Huffman: bits 0-7, los que consume; el resto depende de la clase.
 /// Uno o dos literales ya resueltos: cuántos en los bits 8-9 y sus valores en los 16-31.
 const LIT: u32 = 1 << 10;
@@ -172,6 +174,8 @@ impl<B: Feed> Bits<B> {
         (e != 0).then_some(e >> 16)
     }
 }
+/// Orden en que llegan las longitudes de los códigos de longitud.
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 const LB: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LX: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DB: [u16; 30] =
@@ -203,34 +207,46 @@ pub fn inflate(b: &[u8]) -> Vec<u8> {
 /// Descomprime sin tener nunca todo en memoria: `next` añade entrada (false al acabar) y `out`
 /// recibe la salida por orden (false para parar).
 pub fn inflate_chunks(next: &mut dyn FnMut(&mut Vec<u8>) -> bool, out: &mut dyn FnMut(&[u8]) -> bool) {
-    const CAP: usize = 1 << 21;
-    let mut o = Vec::with_capacity(CAP + 70_000);
     let mut c = Chunks { buf: vec![], next, end: false };
     c.more(&mut 0);
-    let mut done = 0;
+    let p = header(&c.buf);
+    resume(c, p as u64 * 8, &[], out);
+}
+/// Lo mismo desde el bit `from` de lo que haya en `c`, con `back` recién sacado.
+fn resume(c: Chunks, from: u64, back: &[u8], out: &mut dyn FnMut(&[u8]) -> bool) {
+    const CAP: usize = 1 << 21;
+    let mut o = Vec::with_capacity(CAP + 70_000);
+    o.extend_from_slice(back);
+    let mut w = o.len();
+    let mut done = w;
     let mut stop = false;
-    core(c, &mut o, CAP, &mut |o, w| {
+    let mut r = Bits { b: c, p: (from / 8) as usize, acc: 0, n: 0, over: 0 };
+    r.bits((from % 8) as u32);
+    let mut full = |o: &mut [u8], w: usize| {
         stop = !out(&o[done..w]);
         // Solo hacen falta los últimos 32 KB como diccionario.
         o.copy_within(w - 32768..w, 0);
         done = 32768;
         (!stop).then_some(32768)
-    });
+    };
+    blocks(&mut r, 12, &mut o, &mut w, CAP, &mut full, &mut |_, _, _| true);
     if !stop {
-        out(&o[done.min(o.len())..]);
+        out(&o[done.min(w)..w]);
     }
 }
 /// `full` recibe la salida y cuántos bytes son válidos cuando pasan de `cap`; devuelve cuántos
 /// deja al principio, o None para parar.
 fn core<B: Feed>(b: B, o: &mut Vec<u8>, cap: usize, full: &mut dyn FnMut(&mut [u8], usize) -> Option<usize>) {
+    let d = b.all();
+    let p = header(d);
+    let top = top(d.len());
+    let mut r = Bits { b, p, acc: 0, n: 0, over: 0 };
     let mut w = 0;
-    blocks(b, o, &mut w, cap, full);
+    blocks(&mut r, top, o, &mut w, cap, full, &mut |_, _, _| true);
     o.truncate(w);
 }
-/// Sitio que se asegura en la salida antes de cada vuelta: seis literales y una copia entera.
-const ROOM: usize = 6 + 258 + 16;
-fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut dyn FnMut(&mut [u8], usize) -> Option<usize>) {
-    let d = b.all();
+/// Lo que ocupa la cabecera de zlib, si la hay.
+fn header(d: &[u8]) -> usize {
     let mut p = 0;
     while p < d.len() && is_ws(d[p]) && d[p] != 0 {
         p += 1;
@@ -239,14 +255,35 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
     if zlib || (d.len() >= p + 2 && d[p] & 15 == 8 && d[p] >> 4 <= 7) {
         p += 2;
     }
-    // Tablas pequeñas para los flujos cortos, que no amortizan otra cosa.
-    let top = if d.len() > 1 << 14 { 12 } else { 10 };
-    let mut r = Bits { b, p, acc: 0, n: 0, over: 0 };
+    p
+}
+/// Tablas pequeñas para los flujos cortos, que no amortizan otra cosa.
+fn top(len: usize) -> u32 {
+    if len > 1 << 14 { 12 } else { 10 }
+}
+/// Lo que se va descomprimiendo: bytes, o bytes y huecos por rellenar (véase `gang`).
+trait Elem: Copy + Default {
+    fn lit(v: u8) -> Self;
+}
+impl Elem for u8 {
+    #[inline(always)]
+    fn lit(v: u8) -> u8 {
+        v
+    }
+}
+/// Sitio que se asegura en la salida antes de cada vuelta: seis literales y una copia entera.
+const ROOM: usize = 6 + 258 + 16;
+/// `edge` se consulta antes de cada bloque, con el bit donde empieza y lo que ya ha salido; para si
+/// devuelve false. El resultado es si se ha llegado bien hasta ahí o hasta el final.
+fn blocks<B: Feed, E: Elem>(r: &mut Bits<B>, top: u32, o: &mut Vec<E>, w: &mut usize, cap: usize, full: &mut dyn FnMut(&mut [E], usize) -> Option<usize>, edge: &mut dyn FnMut(u64, &[E], usize) -> bool) -> bool {
     loop {
         r.margin();
         if *w > cap {
-            let Some(k) = full(o, *w) else { return };
+            let Some(k) = full(o, *w) else { return false };
             *w = k;
+        }
+        if !edge((r.p as u64 + r.over as u64) * 8 - r.n as u64, o, *w) {
+            return true;
         }
         let last = r.bits(1);
         match r.bits(2) {
@@ -267,13 +304,13 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                     }
                     let e = (r.p + len).min(r.b.all().len());
                     if e == r.p {
-                        return;
+                        return false;
                     }
                     let k = e - r.p;
                     if o.len() < *w + k {
-                        o.resize(*w + k, 0);
+                        o.resize(*w + k, E::default());
                     }
-                    o[*w..*w + k].copy_from_slice(&r.b.all()[r.p..e]);
+                    o[*w..*w + k].iter_mut().zip(&r.b.all()[r.p..e]).for_each(|(o, v)| *o = E::lit(*v));
                     *w += k;
                     len -= k;
                     r.p = e;
@@ -292,7 +329,7 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                     let nd = r.bits(5) as usize + 1;
                     let nc = r.bits(4) as usize + 4;
                     let mut cl = [0u8; 19];
-                    for &i in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15].iter().take(nc) {
+                    for &i in ORDER.iter().take(nc) {
                         cl[i] = r.bits(3) as u8;
                     }
                     let ch = Huff::new(&cl, 7, false);
@@ -300,7 +337,7 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                     let mut i = 0;
                     while i < nl + nd {
                         r.fill();
-                        let Some(s) = r.sym(&ch) else { return };
+                        let Some(s) = r.sym(&ch) else { return false };
                         let (v, n) = match s {
                             0..=15 => (s as u8, 1),
                             16 => (if i > 0 { l[i - 1] } else { 0 }, 3 + r.bits(2)),
@@ -320,11 +357,11 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                 loop {
                     r.margin();
                     if *w > cap {
-                        let Some(k) = full(o, *w) else { return };
+                        let Some(k) = full(o, *w) else { return false };
                         *w = k;
                     }
                     if o.len() < *w + ROOM {
-                        o.resize((*w * 2).clamp(1 << 12, (*w).max(cap)) + ROOM, 0);
+                        o.resize((*w * 2).clamp(1 << 12, (*w).max(cap)) + ROOM, E::default());
                     }
                     r.fill();
                     let mut e = r.look(&lh);
@@ -334,13 +371,13 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                             break;
                         }
                         r.take(e & 255);
-                        o[*w..*w + 2].copy_from_slice(&[(e >> 16) as u8, (e >> 24) as u8]);
+                        o[*w..*w + 2].copy_from_slice(&[E::lit((e >> 16) as u8), E::lit((e >> 24) as u8)]);
                         *w += (e >> 8 & 3) as usize;
                         e = r.look(&lh);
                     }
                     if e & LIT != 0 {
                         if r.over > 8 {
-                            return;
+                            return false;
                         }
                         continue;
                     }
@@ -350,18 +387,18 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                         break;
                     }
                     if e == 0 || s >= 257 + 29 || r.over > 8 {
-                        return;
+                        return false;
                     }
                     let s = s - 257;
                     let len = LB[s] as usize + r.take(LX[s] as u32) as usize;
                     r.fill();
-                    let Some(d) = r.sym(&dh) else { return };
+                    let Some(d) = r.sym(&dh) else { return false };
                     if d >= 30 {
-                        return;
+                        return false;
                     }
                     let dist = DB[d as usize] as usize + r.take((d / 2).saturating_sub(1)) as usize;
                     if dist > *w {
-                        return;
+                        return false;
                     }
                     let (st, e) = (*w - dist, *w + len);
                     if dist >= 16 {
@@ -371,8 +408,8 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                         }
                     } else {
                         // Los `dist` bytes anteriores, repetidos.
-                        let from: [u8; 16] = o[st..st + 16].try_into().unwrap();
-                        let pat: [u8; 16] = std::array::from_fn(|i| from[WRAP[dist][i] as usize]);
+                        let from: [E; 16] = o[st..st + 16].try_into().unwrap();
+                        let pat: [E; 16] = std::array::from_fn(|i| from[WRAP[dist][i] as usize]);
                         let step = 16 - 16 % dist;
                         for i in (0..len).step_by(step) {
                             o[*w + i..*w + i + 16].copy_from_slice(&pat);
@@ -381,10 +418,13 @@ fn blocks<B: Feed>(b: B, o: &mut Vec<u8>, w: &mut usize, cap: usize, full: &mut 
                     *w = e;
                 }
             }
-            _ => break,
+            _ => return false,
         }
-        if last == 1 || r.over > 8 {
-            break;
+        if r.over > 8 {
+            return false;
+        }
+        if last == 1 {
+            return true;
         }
     }
 }
