@@ -28,3 +28,14 @@ fn los_simbolos_repetidos_salen_todos_iguales() {
     let (first, last) = (ink(0, 180), ink(180, 0));
     assert!((first / last - 1.).abs() < 0.15, "{first} {last}");
 }
+
+/// El alfa de los trazos de fuera no entra en un grupo; el de los rellenos se aplica al resultado.
+#[test]
+fn el_alfa_de_los_trazos_no_entra_en_un_grupo() {
+    let c = "/A gs /G Do 1 0 0 1 20 0 cm /F Do";
+    let ink = b"0 0 1 RG 20 w 0 10 m 20 10 l S";
+    let g = "/Subtype/Form/BBox[0 0 20 20]/Group<</S/Transparency>>";
+    let p = draw(40, 20, c, "/ExtGState<</A<</CA .5>>>>/XObject<</G 5 0 R/F 6 0 R>>", &[(g, ink), ("/Subtype/Form/BBox[0 0 20 20]", ink)]);
+    assert!(near(p[10 * 40 + 10], [0, 0, 255], 1), "{:?}", p[10 * 40 + 10]);
+    assert!(near(p[10 * 40 + 30], [127, 127, 255], 2), "{:?}", p[10 * 40 + 30]);
+}
