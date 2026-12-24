@@ -17,3 +17,14 @@ fn mezcla_dentro_de_un_grupo_repetido() {
         }
     }
 }
+
+/// Un símbolo de líneas finas sale igual de oscuro la primera vez que la número cien.
+#[test]
+fn los_simbolos_repetidos_salen_todos_iguales() {
+    let c: String = (0..100).map(|i| format!("q 1 0 0 1 {} {} cm /F Do Q ", i % 10 * 20, i / 10 * 20)).collect();
+    let f = ("/Subtype/Form/BBox[0 0 20 20]/Group<</S/Transparency/I true>>", &b".15 w 2 2 m 18 18 l 2 18 m 18 2 l 2 2 16 16 re S"[..]);
+    let p = draw(200, 200, &c, "/XObject<</F 5 0 R>>", &[f]);
+    let ink = |x: usize, y: usize| (0..400).map(|k| 255 - p[(y + k / 20) * 200 + x + k % 20][0]).sum::<i32>() as f64;
+    let (first, last) = (ink(0, 180), ink(180, 0));
+    assert!((first / last - 1.).abs() < 0.15, "{first} {last}");
+}

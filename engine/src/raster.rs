@@ -120,8 +120,9 @@ pub struct Raster {
     pub any: bool,
     /// Aristas acumuladas: el redondeo de millones de ellas deja un resto visible.
     edges: u32,
-    /// Grosor real, sin engordar a un píxel las líneas finas: para lo que luego se va a reducir.
-    pub exact: bool,
+    /// Lo que mide aquí un píxel de la página, que es hasta donde se engordan las líneas finas: más
+    /// de 1 en lo que luego se va a reducir; 0 para dejar siempre el grosor real.
+    pub pixel: f64,
     /// Aristas apartadas para `dense`, cuando la hay.
     far: Vec<Edge>,
     dense: bool,
@@ -151,7 +152,7 @@ const TOL: f64 = 0.1;
 
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, exact: false, far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
+        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
     }
     /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
@@ -511,7 +512,7 @@ const SPARSE: (f64, f64) = (1., 1.5);
 /// Cuánto engordar hacia un píxel las líneas más finas que él: 1, del todo; 0, nada. Una línea suelta
 /// necesita el píxel para verse; en un trazado tan apretado que las líneas ya se pisan, engordarlas
 /// solo lo convierte en una mancha.
-fn plump(p: &[Seg], m: &Mat) -> f64 {
+fn plump(p: &[Seg], m: &Mat, pixel: f64) -> f64 {
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     let (mut len, mut at, mut start) = (0., (0., 0.), (0., 0.));
     let far = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
@@ -550,7 +551,7 @@ fn plump(p: &[Seg], m: &Mat) -> f64 {
         }
     }
     // Veces que las líneas, con un píxel de grosor, taparían la caja del trazado.
-    let cover = len / ((b[2] - b[0] + 1.) * (b[3] - b[1] + 1.));
+    let cover = len * pixel / ((b[2] - b[0] + pixel) * (b[3] - b[1] + pixel));
     ((SPARSE.1 - cover) / (SPARSE.1 - SPARSE.0)).clamp(0., 1.)
 }
 
@@ -560,15 +561,16 @@ fn plump(p: &[Seg], m: &Mat) -> f64 {
 pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let sc = m.scale().max(1e-9);
     // Grosor en píxeles, con el mínimo ya aplicado.
-    let slim = !rs.exact && st.width * sc.min(m.0[0].hypot(m.0[1])).min(m.0[2].hypot(m.0[3])) < 1.;
-    let fat = if !slim || st.width == 0. { 1. } else { plump(p, m) };
-    let px = |w: f64| if w < 1. { w + (1. - w) * fat } else { w };
+    let one = rs.pixel;
+    let slim = st.width * sc.min(m.0[0].hypot(m.0[1])).min(m.0[2].hypot(m.0[3])) < one;
+    let fat = if !slim || st.width == 0. { 1. } else { plump(p, m, one) };
+    let px = |w: f64| if w < one { w + (one - w) * fat } else { w };
     // Los guiones se miden siempre en espacio de usuario, aunque el grosor vaya en píxeles.
     let mut thin = None;
     {
         // Escala muy desigual y línea fina: trazar en píxeles con grosor uniforme.
         let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
-        let uneven = !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12;
+        let uneven = st.width * sx.min(sy) < one && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12;
         if uneven && st.dash.iter().any(|d| *d > 0.) {
             thin = Some(px(st.width * sc) / 2.);
         } else if uneven {
@@ -593,9 +595,9 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             let mut st = st.clone();
             st.width = px(st.width * sc);
             st.dash.clear();
-            let ex = std::mem::replace(&mut rs.exact, true);
+            let ex = std::mem::replace(&mut rs.pixel, 0.);
             let fade = stroke(rs, &q, &Mat::ID, &st);
-            rs.exact = ex;
+            rs.pixel = ex;
             return fade;
         }
     }
@@ -604,9 +606,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     // Grosor mínimo de un píxel en cada eje principal, salvo en trazados apretados.
     let (sx, sy) = ((m.0[0].hypot(m.0[1])).max(1e-9), (m.0[2].hypot(m.0[3])).max(1e-9));
     let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
-    if !rs.exact {
-        hw = hw.max(px(2. * hw * smin) / 2. / smin);
-    }
+    hw = hw.max(px(2. * hw * smin) / 2. / smin);
     // Lo más que el grosor se aparta del eje, en espacio de usuario.
     let mut reach = hw;
     if let Some(h) = thin {
@@ -648,7 +648,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         None => outline(rs, p, closed, m, st, hw, tol, &vis),
     };
     // Un subcamino, ya aplanado en espacio de usuario.
-    let mut one = |rs: &mut Raster, pts: &mut Vec<(f64, f64)>, closed: bool| {
+    let mut sub = |rs: &mut Raster, pts: &mut Vec<(f64, f64)>, closed: bool| {
         if let Some(v) = &vis {
             // Entero fuera de la zona visible, con el grosor ya contado: ni se mira.
             let b = pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]);
@@ -767,7 +767,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         match *g {
             Seg::M(x, y) => {
                 if cur.len() > 1 {
-                    one(rs, &mut cur, false);
+                    sub(rs, &mut cur, false);
                 }
                 cur.clear();
                 start = (x, y);
@@ -788,24 +788,24 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
             }
             Seg::Z => {
                 if !cur.is_empty() {
-                    one(rs, &mut cur, true);
+                    sub(rs, &mut cur, true);
                 }
                 cur.clear();
             }
             Seg::R(x, y, w, h) => {
                 if cur.len() > 1 {
-                    one(rs, &mut cur, false);
+                    sub(rs, &mut cur, false);
                 }
                 cur.clear();
                 cur.extend(corners(x, y, w, h));
-                one(rs, &mut cur, true);
+                sub(rs, &mut cur, true);
                 cur.clear();
                 start = (x, y);
             }
         }
     }
     if cur.len() > 1 {
-        one(rs, &mut cur, false);
+        sub(rs, &mut cur, false);
     }
     rs.line_pts = cur;
     fade
