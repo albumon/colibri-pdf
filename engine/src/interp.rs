@@ -231,7 +231,7 @@ const MOSAICS: u32 = if cfg!(target_arch = "wasm32") { 40 } else { 200 };
 
 /// Lo que un grupo hereda de quien lo dibuja y puede verse en él.
 #[derive(PartialEq, Eq, Hash)]
-struct FKey(u32, u32, [u8; 3], [u8; 3], [u64; 2], u8, bool);
+struct FKey(u8, u32, u32, [u8; 3], [u8; 3], [u64; 2], u8, bool);
 /// Celda de mosaico: objeto, medidas, color (si no trae el suyo) y modo noche.
 #[derive(PartialEq, Eq, Hash)]
 struct CKey(u32, i32, i32, Option<[u8; 3]>, bool);
@@ -989,7 +989,11 @@ impl<'a> Render<'a> {
         // Los rectángulos más finos que un píxel (filetes de tablas) no deben desvanecerse.
         if let Some(mut r) = is_rect(p, m) {
             for i in 0..2 {
-                if r[i + 2] - r[i] < 1. && !self.rs.exact {
+                let one = self.rs.pixel;
+                if r[i + 2] - r[i] < one && one != 1. {
+                    let (c, w) = ((r[i] + r[i + 2]) / 2., (r[i + 2] - r[i]).max(0.75 * one));
+                    (r[i], r[i + 2]) = (c - w / 2., c + w / 2.);
+                } else if r[i + 2] - r[i] < one {
                     let c = (r[i] + r[i + 2]) / 2.;
                     let (a, w) = (c.floor(), (r[i + 2] - r[i]).max(0.75));
                     let c = c.clamp(a + w / 2., a + 1. - w / 2.);
@@ -1257,12 +1261,14 @@ impl<'a> Render<'a> {
             let l = match hit {
                 Some(l) => l,
                 None => {
-                    let ex = self.rs.exact;
-                    self.rs.exact |= fine;
+                    let ex = self.rs.pixel;
+                    if fine {
+                        self.rs.pixel = 0.;
+                    }
                     let shape = std::mem::replace(&mut self.shape, false);
                     let l = cell_of(self);
                     self.shape = shape;
-                    self.rs.exact = ex;
+                    self.rs.pixel = ex;
                     if key.0 > 0 {
                         self.hold(l.px.len() * if fine { 36 } else { 4 });
                         self.c.cells.borrow_mut().insert(key, l.clone());
@@ -1534,7 +1540,13 @@ impl<'a> Render<'a> {
             }
         }
         let l = &g.line;
-        let key = FKey(f.id.0, l.cap as u32 * 4 + l.join as u32, g.fill.rgb, g.stroke.rgb, [l.width.to_bits(), l.miter.to_bits()], self.nocolor as u8, self.night);
+        // Lo que medirá un píxel de la página en la textura, por cuartos de octava: así las
+        // líneas finas salen igual que las veces que se dibuja tal cual.
+        let pixel = match self.rs.pixel * SIDE / sx.max(sy) {
+            p if p > 0. => ((p.log2() * 4.).round() / 4.).exp2().clamp(SIDE / TINY, 16.),
+            _ => 0.,
+        };
+        let key = FKey((pixel * 8.) as u8, f.id.0, l.cap as u32 * 4 + l.join as u32, g.fill.rgb, g.stroke.rgb, [l.width.to_bits(), l.miter.to_bits()], self.nocolor as u8, self.night);
         let hit = self.c.forms.borrow().get(&key).cloned();
         let m = match hit {
             Some(m) => m,
@@ -1543,9 +1555,9 @@ impl<'a> Render<'a> {
                 let (w, h) = ((bw * k).ceil().max(4.), (bh * k).ceil().max(4.));
                 let r = IRect::new(0, 0, w as i32, h as i32);
                 let to = Mat([w / bw, 0., 0., -h / bh, -b[0] * w / bw, b[3] * h / bh]);
-                let ex = std::mem::replace(&mut self.rs.exact, true);
+                let ex = std::mem::replace(&mut self.rs.pixel, pixel);
                 let l = self.isolated(f, res, r, &to);
-                self.rs.exact = ex;
+                self.rs.pixel = ex;
                 let m = Rc::new(Mips::new(Img { w: r.w(), h: r.h(), px: l.px, stencil: false }));
                 self.hold(r.w() * r.h() * 6);
                 self.c.forms.borrow_mut().insert(key, m.clone());
