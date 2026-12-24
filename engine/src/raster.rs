@@ -624,7 +624,8 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         let nd = st.dash.len();
         let mut ph = st.phase.rem_euclid(dsum * if nd % 2 == 1 { 2. } else { 1. });
         let (mut i, mut on) = (0, true);
-        while ph >= st.dash[i % nd] {
+        // Un guion de longitud cero justo al empezar también es un punto.
+        while ph >= st.dash[i % nd] && !(on && ph == 0. && st.dash[i % nd] == 0.) {
             ph -= st.dash[i % nd];
             i += 1;
             on = !on;
@@ -677,9 +678,20 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 pos += left;
                 let q = (a.0 + (b.0 - a.0) * pos / len, a.1 + (b.1 - a.1) * pos / len);
                 if on {
-                    seg.push(q);
-                    if seg.len() > 1 {
-                        outline(rs, &seg, false);
+                    if st.dash[i % nd] == 0. {
+                        // Guion de longitud cero: un punto, o un cuadrado que sigue la línea.
+                        let d = (ux * 1e-4 * hw, uy * 1e-4 * hw);
+                        match (st.cap, thin) {
+                            (0, _) => {}
+                            (1, Some(h)) => circle(rs, m.pt(q.0, q.1), h, &Mat::ID, TOL),
+                            (1, None) => circle(rs, q, hw, m, tol),
+                            _ => outline(rs, &[(q.0 - d.0, q.1 - d.1), (q.0 + d.0, q.1 + d.1)], false),
+                        }
+                    } else {
+                        seg.push(q);
+                        if seg.len() > 1 {
+                            outline(rs, &seg, false);
+                        }
                     }
                     seg.clear();
                 } else {
@@ -688,12 +700,6 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 on = !on;
                 i += 1;
                 left = st.dash[i % nd];
-                if left == 0. && on {
-                    // Punto: guion de longitud cero con remate.
-                    let e = 1e-6 * hw;
-                    let d = ((b.0 - a.0) / len * e, (b.1 - a.1) / len * e);
-                    seg.push((q.0 + d.0, q.1 + d.1));
-                }
             }
             left -= len - pos;
             if on {
