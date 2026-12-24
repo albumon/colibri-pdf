@@ -1521,8 +1521,8 @@ impl<'a> Render<'a> {
     /// Un grupo aislado dibujado muchas veces a tamaño diminuto se pinta una vez, con de sobra
     /// resolución, y se coloca como imagen reducida. Devuelve si lo ha hecho.
     fn form_texture(&mut self, f: &Rc<Stream>, res: Option<&Dict>, ctm: &Mat) -> bool {
-        const TINY: f64 = 32.;
-        const SIDE: f64 = 128.;
+        const TINY: f64 = 64.;
+        const SIDE: f64 = 256.;
         let Some(b) = self.doc.nums(&f.dict, "BBox").filter(|b| b.len() == 4).map(|b| norm([b[0], b[1], b[2], b[3]])) else { return false };
         let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
         let (sx, sy) = (ctm.0[0].hypot(ctm.0[1]) * bw, ctm.0[2].hypot(ctm.0[3]) * bh);
@@ -1543,10 +1543,10 @@ impl<'a> Render<'a> {
         // Lo que medirá un píxel de la página en la textura, por cuartos de octava: así las
         // líneas finas salen igual que las veces que se dibuja tal cual.
         let pixel = match self.rs.pixel * SIDE / sx.max(sy) {
-            p if p > 0. => ((p.log2() * 4.).round() / 4.).exp2().clamp(SIDE / TINY, 16.),
+            p if p > 0. => ((p.log2() * 4.).round() / 4.).exp2().clamp(SIDE / TINY, 32.),
             _ => 0.,
         };
-        let key = FKey((pixel * 8.) as u8, f.id.0, l.cap as u32 * 4 + l.join as u32, g.fill.rgb, g.stroke.rgb, [l.width.to_bits(), l.miter.to_bits()], self.nocolor as u8, self.night);
+        let key = FKey((pixel * 4.) as u8, f.id.0, l.cap as u32 * 4 + l.join as u32, g.fill.rgb, g.stroke.rgb, [l.width.to_bits(), l.miter.to_bits()], self.nocolor as u8, self.night);
         let hit = self.c.forms.borrow().get(&key).cloned();
         let m = match hit {
             Some(m) => m,
@@ -1564,9 +1564,9 @@ impl<'a> Render<'a> {
                 m
             }
         };
-        // El nivel con entre una y dos muestras por píxel.
+        // El nivel con entre dos y cuatro muestras por píxel: al colocarlo se promedian cuatro puntos.
         let mut lv = 0;
-        while lv + 1 < m.0.len() && m.0[lv + 1].w as f64 >= sx && m.0[lv + 1].h as f64 >= sy {
+        while lv + 1 < m.0.len() && m.0[lv + 1].w as f64 >= 2. * sx && m.0[lv + 1].h as f64 >= 2. * sy {
             lv += 1;
         }
         let place = Mat([bw, 0., 0., bh, b[0], b[1]]).then(ctm);
