@@ -32,10 +32,12 @@ struct Src {
 }
 
 /// Decodifica con una reducción aproximada de `scale` píxeles fuente por píxel destino.
-pub fn load(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64) -> Option<Img> {
-    load_d(doc, s, res, scale, 0)
+/// `scale` es cuántas muestras caben en un píxel; con `area`, el dibujo sabe promediar lo que quede
+/// por reducir y a las imágenes gigantes les conviene llegar con algo de sobra.
+pub fn load(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool) -> Option<Img> {
+    load_d(doc, s, res, scale, area, 0)
 }
-fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> Option<Img> {
+fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, depth: u32) -> Option<Img> {
     let d = &s.dict;
     let mut w = doc.get2(d, "Width", "W").int().unwrap_or(0).max(0) as usize;
     let mut h = doc.get2(d, "Height", "H").int().unwrap_or(0).max(0) as usize;
@@ -47,7 +49,10 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> 
     let cso = doc.get2(d, "ColorSpace", "CS");
     let mut cs = if stencil { None } else { Cs::load(doc, &cso, res) };
     if !stencil && scale >= 2. && bpc == 8 {
-        if let Some(i) = giant(doc, s, w, h, cs.as_ref(), scale as usize) {
+        // Hasta cuatro muestras por píxel, sin pasar de 16 millones.
+        let fine = (scale / 4.).max((w as f64 * h as f64 / (1 << 24) as f64).sqrt()).ceil() as usize;
+        let r = if area { fine.clamp(1, scale as usize) } else { scale as usize };
+        if let Some(i) = giant(doc, s, w, h, cs.as_ref(), r) {
             return Some(i);
         }
     }
@@ -162,7 +167,7 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, depth: u32) -> 
     if let (Some(m), true) = (m, depth == 0) {
         let mw = doc.get2(&m.dict, "Width", "W").num().unwrap_or(w as f64);
         let explicit = sm.stream().is_none();
-        if let Some(a) = load_d(doc, m, res, raw * mw / w as f64, 1) {
+        if let Some(a) = load_d(doc, m, res, raw * mw / w as f64, false, 1) {
             let matte = doc.nums(&m.dict, "Matte").map(|c| cs.rgb(&c));
             img = with_alpha(img, &a, explicit, matte);
         }
@@ -205,7 +210,7 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     // Con paleta o tinta, la muestra no es proporcional al color: se promedian los colores.
     let lut = (n == 1 && !matches!(**cs, Cs::Gray)).then(|| (0..256).map(|v| cs.rgb(&[ramp(cs, v)])).map(|c| c[0] as u64 | (c[1] as u64) << 21 | (c[2] as u64) << 42).collect::<Vec<_>>());
     let (on, cs) = if lut.is_some() { (3, &Rc::new(Cs::Rgb)) } else { (n, cs) };
-    let mut red = Reduce { w, n, on, lut, r, rb, h, row: vec![], y: 0, acc: vec![0; ow * on], out: Vec::with_capacity(ow * oh * on) };
+    let mut red = Reduce { w, n, on, lut, r, rb, h, row: vec![], y: 0, sum: vec![0; rb], acc: vec![0; ow * on], out: Vec::with_capacity(ow * oh * on) };
     let mut rows = Rows { rb, n, png: png.then(|| (vec![], vec![])) };
     let mut pos = 0;
     let mut next = |b: &mut Vec<u8>| {
@@ -319,6 +324,8 @@ struct Reduce {
     h: usize,
     row: Vec<u8>,
     y: usize,
+    /// Sumas de cada byte de las últimas filas; 257 filas de 8 bits caben justas en 16.
+    sum: Vec<u16>,
     acc: Vec<u32>,
     out: Vec<u8>,
 }
@@ -356,32 +363,13 @@ impl Reduce {
                     }
                 }
             }
-            1 => self.acc.iter_mut().zip(l.chunks(r)).for_each(|(a, c)| *a += c.iter().map(|v| *v as u32).sum::<u32>()),
-            3 => {
-                for (a, c) in self.acc.chunks_exact_mut(3).zip(l.chunks(3 * r)) {
-                    // Bloques de 48 bytes: tres sumas de 16 sin mezclar canales, que se vectorizan.
-                    let mut t = [0u32; 3];
-                    let mut it = c.chunks_exact(48);
-                    let mut s = [0u16; 48];
-                    let mut k = 0;
-                    for b in &mut it {
-                        for (s, v) in s.iter_mut().zip(b) {
-                            *s += *v as u16;
-                        }
-                        k += 1;
-                        if k == 256 {
-                            s.iter_mut().enumerate().for_each(|(i, v)| t[i % 3] += std::mem::take(v) as u32);
-                            k = 0;
-                        }
-                    }
-                    s.iter().enumerate().for_each(|(i, v)| t[i % 3] += *v as u32);
-                    it.remainder().iter().enumerate().for_each(|(i, v)| t[i % 3] += *v as u32);
-                    (a[0], a[1], a[2]) = (a[0] + t[0], a[1] + t[1], a[2] + t[2]);
-                }
-            }
             _ => {
-                for (a, c) in self.acc.chunks_exact_mut(n).zip(l.chunks(n * r)) {
-                    c.iter().enumerate().for_each(|(i, v)| a[i % n] += *v as u32);
+                // Primero se suman filas enteras, que se vectoriza bien, y al final las columnas.
+                for (a, v) in self.sum.iter_mut().zip(l) {
+                    *a += *v as u16;
+                }
+                if (self.y % r + 1).is_multiple_of(257) || (self.y + 1).is_multiple_of(r) {
+                    self.fold();
                 }
             }
         }
@@ -389,6 +377,16 @@ impl Reduce {
         if self.y % r == 0 {
             self.flush(r);
         }
+    }
+    /// Pasa a las celdas lo sumado por filas.
+    fn fold(&mut self) {
+        let n = self.n;
+        for (a, c) in self.acc.chunks_exact_mut(n).zip(self.sum.chunks(n * self.r)) {
+            for c in c.chunks_exact(n) {
+                a.iter_mut().zip(c).for_each(|(a, v)| *a += *v as u32);
+            }
+        }
+        self.sum.fill(0);
     }
     fn flush(&mut self, rows: usize) {
         for (x, a) in self.acc.chunks_exact_mut(self.on).enumerate() {
@@ -401,6 +399,9 @@ impl Reduce {
     }
     fn end(&mut self) {
         if self.y % self.r > 0 {
+            if self.lut.is_none() {
+                self.fold();
+            }
             self.flush(self.y % self.r);
         }
     }
@@ -716,6 +717,66 @@ pub fn mul(p: u32, a: u32) -> u32 {
     let ag = (p >> 8 & 0xff00ff) * a + 0x800080;
     ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) | ((ag + (ag >> 8 & 0xff00ff)) & 0xff00ff00)
 }
+/// Qué muestras cubre cada píxel, con pesos que suman 256. `range(i)` da el tramo del píxel `i`.
+pub struct Area {
+    /// Por píxel: primera muestra y dónde acaban sus pesos.
+    at: Vec<(u32, u32)>,
+    w: Vec<u16>,
+}
+impl Area {
+    pub fn new(px: usize, n: usize, range: impl Fn(usize) -> (f64, f64)) -> Area {
+        let mut a = Area { at: Vec::with_capacity(px), w: vec![] };
+        for i in 0..px {
+            let (u, v) = range(i);
+            let (u, v) = (u.min(v), u.max(v));
+            // Fuera de la imagen se repite el borde.
+            let u = u.clamp(0., n as f64 - 1e-3);
+            let v = v.clamp(u + 1e-3, n as f64);
+            let (i0, i1) = (u as usize, (v.ceil() as usize).min(n));
+            // Se redondea la suma acumulada: así el total siempre es 256.
+            let f = |x: f64| ((x.min(v) - u) / (v - u) * 256. + 0.5) as u16;
+            let mut last = 0;
+            for k in i0..i1 {
+                let t = f(k as f64 + 1.);
+                a.w.push(t - last);
+                last = t;
+            }
+            a.at.push((i0 as u32, a.w.len() as u32));
+        }
+        a
+    }
+    /// Primera muestra y pesos del píxel `i`.
+    pub fn get(&self, i: usize) -> (usize, &[u16]) {
+        let from = if i > 0 { self.at[i - 1].1 } else { 0 };
+        (self.at[i].0 as usize, &self.w[from as usize..self.at[i].1 as usize])
+    }
+    /// Muestras que usa entre todos los píxeles.
+    pub fn span(&self) -> (usize, usize) {
+        (0..self.at.len()).fold((usize::MAX, 0), |(a, b), i| {
+            let (k, w) = self.get(i);
+            (a.min(k), b.max(k + w.len()))
+        })
+    }
+}
+/// Suma `src` por su peso en `acc`, con los cuatro canales separados en 16 bits.
+pub fn add_row(acc: &mut [u64], src: &[u32], w: u16) {
+    for (a, p) in acc.iter_mut().zip(src) {
+        let p = *p as u64;
+        *a += ((p & 0xff00ff) | (p & 0xff00ff00) << 24) * w as u64;
+    }
+}
+/// Media de columnas ya sumadas por filas con `add_row`.
+#[inline(always)]
+pub fn sum_cols(acc: &[u64], w: &[u16]) -> u32 {
+    let (mut lo, mut hi) = (0x8000_0000_8000u64, 0x8000_0000_8000u64);
+    for (a, w) in acc.iter().zip(w) {
+        lo += (a & 0xffff_0000_ffff) * *w as u64;
+        hi += (a >> 16 & 0xffff_0000_ffff) * *w as u64;
+    }
+    // Pares: muestras 0 y 1 en `lo`, 2 y 3 en `hi`.
+    let g = |v: u64, k: u32| (v >> (16 + k)) as u32 & 255;
+    g(lo, 0) | g(lo, 32) << 8 | g(hi, 0) << 16 | g(hi, 32) << 24
+}
 /// Muestras vecinas y peso (0..256) para una coordenada continua.
 #[inline]
 pub fn tap(u: f64, n: usize) -> (u32, u32, u32) {
@@ -730,11 +791,6 @@ pub fn mix_rows(a: &[u32], b: &[u32], t: u32, o: &mut [u32]) {
     }
     for ((o, a), b) in o.iter_mut().zip(a).zip(b) {
         *o = mix(*a, *b, t);
-    }
-}
-pub fn avg_rows(a: &mut [u32], b: &[u32]) {
-    for (a, b) in a.iter_mut().zip(b) {
-        *a = (*a & b) + ((*a ^ b) >> 1 & 0x7f7f7f7f);
     }
 }
 #[inline(always)]
@@ -771,7 +827,7 @@ mod tests {
             let rb = w * n;
             let raw: Vec<u8> = (0..h).flat_map(|y| std::iter::once((y % 6) as u8).chain((0..rb).map(|_| rnd(256) as u8)).collect::<Vec<_>>()).collect();
             let p = Dict(vec![("Predictor".into(), Obj::Int(15)), ("Colors".into(), Obj::Int(n as i64)), ("Columns".into(), Obj::Int(w as i64))].into_iter().collect());
-            let new = || Reduce { w, n, on: n, lut: None, r, rb, h, row: vec![], y: 0, acc: vec![0; w.div_ceil(r) * n], out: vec![] };
+            let new = || Reduce { w, n, on: n, lut: None, r, rb, h, row: vec![], y: 0, sum: vec![0; rb], acc: vec![0; w.div_ceil(r) * n], out: vec![] };
             let mut want = new();
             want.push(&crate::filter::predictor(raw.clone(), &p));
             want.end();
@@ -790,7 +846,7 @@ mod tests {
     fn reducir_con_paleta() {
         let w = 20_000;
         let lut = (0..256).map(|v| [255u64, 128 << 21, 255 << 42].get(v).copied().unwrap_or(0)).collect();
-        let mut red = Reduce { w, n: 1, on: 3, lut: Some(lut), r: 10_000, rb: w, h: 2, row: vec![], y: 0, acc: vec![0; 6], out: vec![] };
+        let mut red = Reduce { w, n: 1, on: 3, lut: Some(lut), r: 10_000, rb: w, h: 2, row: vec![], y: 0, sum: vec![0; w], acc: vec![0; 6], out: vec![] };
         // Celda izquierda, rojo y azul a medias; la derecha, verde. En trozos que no coinciden con las filas.
         let row: Vec<u8> = (0..w).map(|x| if x < 10_000 { (x % 2 * 2) as u8 } else { 1 }).collect();
         row.repeat(2).chunks(7001).for_each(|b| drop(red.push(b)));
