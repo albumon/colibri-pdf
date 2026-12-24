@@ -505,11 +505,64 @@ pub struct Stroke {
     pub phase: f64,
 }
 
+/// Cobertura hasta la que un trazado cuenta como suelto y desde la que cuenta como apretado. Con 1,
+/// sus líneas a un píxel ya bastarían para tapar la caja entera; ninguna figura simple llega.
+const SPARSE: (f64, f64) = (1., 1.5);
+/// Cuánto engordar hacia un píxel las líneas más finas que él: 1, del todo; 0, nada. Una línea suelta
+/// necesita el píxel para verse; en un trazado tan apretado que las líneas ya se pisan, engordarlas
+/// solo lo convierte en una mancha.
+fn plump(p: &[Seg], m: &Mat) -> f64 {
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let (mut len, mut at, mut start) = (0., (0., 0.), (0., 0.));
+    let far = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let mut put = |q: (f64, f64)| b = [b[0].min(q.0), b[1].min(q.1), b[2].max(q.0), b[3].max(q.1)];
+    for g in p {
+        match *g {
+            Seg::M(x, y) => {
+                at = m.pt(x, y);
+                start = at;
+            }
+            Seg::L(x, y) => {
+                let q = m.pt(x, y);
+                put(at);
+                put(q);
+                len += far(at, q);
+                at = q;
+            }
+            Seg::C(a, b, c, d, e, f) => {
+                let (u, v, q) = (m.pt(a, b), m.pt(c, d), m.pt(e, f));
+                [at, u, v, q].into_iter().for_each(&mut put);
+                // Entre la cuerda y el polígono de control.
+                len += (far(at, q) + far(at, u) + far(u, v) + far(v, q)) / 2.;
+                at = q;
+            }
+            Seg::Z => {
+                len += far(at, start);
+                at = start;
+            }
+            Seg::R(x, y, w, h) => {
+                let c = corners(x, y, w, h).map(|c| m.pt(c.0, c.1));
+                c.into_iter().for_each(&mut put);
+                len += 2. * (far(c[0], c[1]) + far(c[1], c[2]));
+                at = c[0];
+                start = at;
+            }
+        }
+    }
+    // Veces que las líneas, con un píxel de grosor, taparían la caja del trazado.
+    let cover = len / ((b[2] - b[0] + 1.) * (b[3] - b[1] + 1.));
+    ((SPARSE.1 - cover) / (SPARSE.1 - SPARSE.0)).clamp(0., 1.)
+}
+
 /// Convierte el trazo en piezas convexas y las acumula en el rasterizador.
 /// Traza `p`. Devuelve la opacidad con que hay que pintarlo: menos de 1 si los guiones son tan
 /// cortos que solo se ve su proporción.
 pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let sc = m.scale().max(1e-9);
+    // Grosor en píxeles, con el mínimo ya aplicado.
+    let slim = !rs.exact && st.width * sc.min(m.0[0].hypot(m.0[1])).min(m.0[2].hypot(m.0[3])) < 1.;
+    let fat = if !slim || st.width == 0. { 1. } else { plump(p, m) };
+    let px = |w: f64| if w < 1. { w + (1. - w) * fat } else { w };
     // Los guiones se miden siempre en espacio de usuario, aunque el grosor vaya en píxeles.
     let mut thin = None;
     {
@@ -517,7 +570,7 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
         let (sx, sy) = (m.0[0].hypot(m.0[1]), m.0[2].hypot(m.0[3]));
         let uneven = !rs.exact && st.width * sx.min(sy) < 1. && sx.max(sy) > sx.min(sy) * 1.2 && m.det().abs() > 1e-12;
         if uneven && st.dash.iter().any(|d| *d > 0.) {
-            thin = Some((st.width * sc).max(1.) / 2.);
+            thin = Some(px(st.width * sc) / 2.);
         } else if uneven {
             let mut q: Path = Vec::with_capacity(p.len());
             let t = |x: f64, y: f64| m.pt(x, y);
@@ -538,18 +591,21 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
                 }
             }
             let mut st = st.clone();
-            st.width = (st.width * sc).max(1.);
+            st.width = px(st.width * sc);
             st.dash.clear();
-            return stroke(rs, &q, &Mat::ID, &st);
+            let ex = std::mem::replace(&mut rs.exact, true);
+            let fade = stroke(rs, &q, &Mat::ID, &st);
+            rs.exact = ex;
+            return fade;
         }
     }
     // Más allá de millones de píxeles solo se perderían decimales.
     let mut hw = (st.width / 2.).min(1e7 / sc);
-    // Grosor mínimo de un píxel en cada eje principal.
+    // Grosor mínimo de un píxel en cada eje principal, salvo en trazados apretados.
     let (sx, sy) = ((m.0[0].hypot(m.0[1])).max(1e-9), (m.0[2].hypot(m.0[3])).max(1e-9));
     let smin = if m.det().abs() < 1e-12 { sx.max(sy) } else { sc };
     if !rs.exact {
-        hw = hw.max(0.5 / smin);
+        hw = hw.max(px(2. * hw * smin) / 2. / smin);
     }
     // Lo más que el grosor se aparta del eje, en espacio de usuario.
     let mut reach = hw;
