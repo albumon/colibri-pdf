@@ -45,6 +45,12 @@ De dónde sale la velocidad:
 - Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
 
+## Novedades de la 1.2.3
+
+- Las líneas punteadas con remate redondo muestran los puntos enteros, también el primero.
+- Las líneas más finas que un píxel solo se engordan cuando están sueltas: en un trazado muy apretado conservan su grosor real y ya no forman una mancha.
+- Un símbolo de líneas finas que se repite muchas veces sale igual de oscuro siempre.
+
 ## Novedades de la 1.2.2
 
 - El relleno y el trazo de una misma orden, con transparencia, se dibujan como un solo objeto.
