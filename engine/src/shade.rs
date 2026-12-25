@@ -497,7 +497,9 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
     Some(Box::new(move |y, x0, o| {
         for (i, p) in o.iter_mut().enumerate() {
             let x = x0 + i as i32;
-            *p = if y >= region.y0 && y < region.y1 && x >= region.x0 && x < region.x1 { px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] } else { 0 };
+            let show = y >= region.y0 && y < region.y1 && x >= region.x0 && x < region.x1
+                && (bbox.is_none() || inv.is_some_and(|m| { let p = m.pt(x as f64 + 0.5, y as f64 + 0.5); inside(p.0, p.1) }));
+            *p = if show { px[(y - region.y0) as usize * region.w() + (x - region.x0) as usize] } else { 0 };
         }
     }))
 }
