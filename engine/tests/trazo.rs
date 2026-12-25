@@ -63,3 +63,13 @@ fn las_agujas_apretadas_dan_un_tono_liso() {
     let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
     assert!((mean - 127.5).abs() < 2. && sd < 3., "{mean} {sd}");
 }
+
+/// Líneas de una cincuentava de píxel, casi tan juntas como para no engordarlas nada: dejan más o menos
+/// su tinta, no varias veces más.
+#[test]
+fn las_lineas_apretadas_no_se_oscurecen_de_golpe() {
+    let c = (0..32).fold(".02 w ".to_string(), |c, i| c + &format!("{:.3} 10 m {:.3} 30 l ", 10. + i as f64 * 20. / 31., 10. + i as f64 * 20. / 31.)) + "S";
+    let ink = draw(40, 40, &c, "", &[]).iter().map(|p| 255 - p[0]).sum::<i32>() as f64;
+    let real = 32. * 20. * 0.02 * 255.;
+    assert!(ink > real * 0.5 && ink < real * 2.5, "{ink} en vez de {real}");
+}
