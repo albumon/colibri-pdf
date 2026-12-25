@@ -1,5 +1,6 @@
 //! Funciones PDF (tipos 0, 2, 3 y 4) y espacios de color.
 use crate::doc::Doc;
+use crate::icc::Icc;
 use crate::obj::*;
 use std::rc::Rc;
 
@@ -304,6 +305,7 @@ pub enum Cs {
     /// CalRGB/CalGray que se apartan de sRGB: gamma y matriz a RGB lineal.
     Cal { n: usize, g: [f64; 3], m: [f64; 9] },
     Lab { wp: [f64; 3], range: [f64; 4] },
+    Icc(Icc),
     Indexed { hi: usize, table: Vec<[u8; 3]> },
     Tint { n: usize, alt: Rc<Cs>, f: Func, none: bool },
     Pattern(Option<Rc<Cs>>),
@@ -372,11 +374,23 @@ impl Cs {
                         return Some(c);
                     }
                 }
-                match n {
-                    1 => Cs::Gray,
-                    4 => Cs::Cmyk,
-                    _ => Cs::Rgb,
+                let id = s.stream().map_or(0, |s| s.id.0);
+                if let Some(c) = doc.profiles.borrow().get(&id) {
+                    return Some(c.clone());
                 }
+                // Sin perfil legible vale el espacio de dispositivo con los mismos componentes.
+                let c = Rc::new(match s.stream().and_then(|s| Icc::load(&doc.data(s), n.max(0) as usize)).filter(|i| !i.plain()) {
+                    Some(i) => Cs::Icc(i),
+                    None => match n {
+                        1 => Cs::Gray,
+                        4 => Cs::Cmyk,
+                        _ => Cs::Rgb,
+                    },
+                });
+                if id > 0 {
+                    doc.profiles.borrow_mut().insert(id, c.clone());
+                }
+                return Some(c);
             }
             "Lab" => {
                 let p = at(1);
@@ -441,6 +455,7 @@ impl Cs {
     pub fn n(&self) -> usize {
         match self {
             Cs::Cal { n, .. } => *n,
+            Cs::Icc(i) => i.n,
             Cs::Gray | Cs::Indexed { .. } => 1,
             Cs::Rgb | Cs::Lab { .. } => 3,
             Cs::Cmyk => 4,
@@ -467,6 +482,7 @@ impl Cs {
         match self {
             Cs::Gray => [b8(g(0)); 3],
             Cs::Rgb => [b8(g(0)), b8(g(1)), b8(g(2))],
+            Cs::Icc(i) => i.rgb(c),
             Cs::Cmyk => {
                 let f = |i| g(i).clamp(0., 1.) as f32;
                 cmyk(f(0), f(1), f(2), f(3))

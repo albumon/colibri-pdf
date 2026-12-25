@@ -531,8 +531,12 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
                     }
                 } else {
                     let k = p[..nc].iter().fold(0u32, |a, v| a << 8 | *v as u32);
-                    let f = || cs.rgb(&(0..nc).map(|i| map(p[i], i)).collect::<Vec<_>>());
-                    if nc <= 4 { recall(&mut memo, k, f) } else { f() }
+                    if nc <= 4 {
+                        let c: [f64; 4] = std::array::from_fn(|i| if i < nc { map(p[i], i) } else { 0. });
+                        recall(&mut memo, k, || cs.rgb(&c[..nc]))
+                    } else {
+                        cs.rgb(&(0..nc).map(|i| map(p[i], i)).collect::<Vec<_>>())
+                    }
                 };
                 let mut a = s.alpha.map_or(255, |i| p.get(i).copied().unwrap_or(255)) as u32;
                 if let Some(k) = &key {

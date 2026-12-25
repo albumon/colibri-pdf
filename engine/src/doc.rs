@@ -1,4 +1,5 @@
 //! Documento: tabla xref, carga perezosa de objetos, reparación y árbol de páginas.
+use crate::color::Cs;
 use crate::crypt::Crypt;
 use crate::filter;
 use crate::obj::*;
@@ -54,6 +55,8 @@ pub struct Doc {
     inh: RefCell<Option<(usize, Dict)>>,
     repaired: Cell<bool>,
     pub hidden_oc: RefCell<Vec<u32>>,
+    /// Perfiles de color ya leídos, por objeto.
+    pub profiles: RefCell<HashMap<u32, Rc<Cs>>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -106,6 +109,7 @@ impl Doc {
             inh: Default::default(),
             repaired: Cell::new(false),
             hidden_oc: Default::default(),
+            profiles: Default::default(),
         };
         if d.src.len() < 20 {
             return Err(OpenErr::NotPdf);
