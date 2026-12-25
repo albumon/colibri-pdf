@@ -149,7 +149,11 @@ fn run(a: &[String]) -> i32 {
     let count = doc.page_count();
     say(format!("{{\"paso\":\"abrir\",\"s\":{:.6},\"paginas\":{count}}}", t.elapsed().as_secs_f64()));
     let side: f64 = a[1].parse::<f64>().unwrap_or(1000.).clamp(1., 20000.);
-    let c = Caches::default();
+    let again = || open(&a[0]);
+    std::thread::scope(|s| pages(a, &doc, side, colibri::par::Crew::new(s, &again)))
+}
+fn pages(a: &[String], doc: &Doc, side: f64, mut crew: colibri::par::Crew) -> i32 {
+    let mut c = Caches::default();
     for n in a[3..].iter().filter_map(|n| n.parse::<usize>().ok()).filter(|n| *n > 0) {
         LAST.store(n, Ordering::Relaxed);
         let t = Instant::now();
@@ -159,7 +163,7 @@ fn run(a: &[String]) -> i32 {
             let m = w.max(h);
             let f = |v: f64| ((side * v / m + 0.5) as i32).max(1);
             let r = IRect::new(0, 0, f(w), f(h));
-            let px = colibri::par::page(&|| open(&a[0]), &doc, &c, n - 1, side / m, r, false, colibri::par::threads(&doc, n - 1))?;
+            let px = crew.page(doc, &mut c, n - 1, side / m, r)?;
             Some((px, r, w, h))
         });
         let Some((px, r, w, h)) = done else {
@@ -168,7 +172,7 @@ fn run(a: &[String]) -> i32 {
         };
         say(format!("{{\"paso\":\"pagina\",\"n\":{n},\"s\":{:.6},\"pt\":[{w:.3},{h:.3}],\"px\":[{},{}]}}", t.elapsed().as_secs_f64(), r.w(), r.h()));
         let mut b = format!("P6\n{} {}\n255\n", r.w(), r.h()).into_bytes();
-        b.extend(px.iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]));
+        b.extend(px.iter().flat_map(|l| &l.px).flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]));
         if std::fs::write(format!("{}_p{n}.ppm", a[2]), b).is_err() {
             eprintln!("no se puede escribir {}_p{n}.ppm", a[2]);
             return 1;
