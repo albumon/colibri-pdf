@@ -701,23 +701,34 @@ fn with_alpha(c: Img, a: &Img, explicit: bool, matte: Option<[u8; 3]>) -> Img {
         px.iter_mut().zip(&c.px).zip(&a.px).for_each(|((o, c), a)| *o = mul(*c, a & 255));
         return Img { w, h, px, stencil: false };
     }
-    for y in 0..h {
-        let ay = y * a.h / h;
-        let cy = y * c.h / h;
-        for x in 0..w {
-            let m = a.px[ay * a.w + x * a.w / w];
-            // El alfa de una plantilla ya significa "pintar"; como SMask vale su luminancia.
-            let m = if a.stencil { if explicit { m >> 24 } else { 255 - (m >> 24) } } else { m & 255 };
-            if m == 0 {
-                continue;
-            }
-            let p = if same { c.px[cy * c.w + x] } else { bilinear(&c, (x as f32 + 0.5) * c.w as f32 / w as f32, (y as f32 + 0.5) * c.h as f32 / h as f32) };
-            px[y * w + x] = match matte {
+    let level = |m: u32| if a.stencil { if explicit { m >> 24 } else { 255 - (m >> 24) } } else { m & 255 };
+    // Qué columna de la máscara toca a cada píxel, y entre qué dos del color cae.
+    let ax: Vec<u32> = (0..w).map(|x| (x * a.w / w) as u32).collect();
+    let cx: Vec<(u32, u32, u32)> = if same { vec![] } else { (0..w).map(|x| tap_f((x as f32 + 0.5) * c.w as f32 / w as f32, c.w)).collect() };
+    let tall = tall(h);
+    crate::par::each(px.chunks_mut((w * tall).max(1)), w * h > HEAVY, |i, px| {
+        for (y, px) in (i * tall..).zip(px.chunks_exact_mut(w)) {
+            let m = &a.px[y * a.h / h * a.w..][..a.w];
+            let paint = |o: &mut u32, p: u32, m: u32| *o = match matte {
                 Some(t) => unmatte(p, t, m),
                 None => mul(p, m),
             };
+            // El alfa de una plantilla ya significa "pintar"; como SMask vale su luminancia.
+            let row = px.iter_mut().zip(ax.iter().map(|i| level(m[*i as usize])));
+            if same {
+                row.zip(&c.px[y * w..]).filter(|((_, m), _)| *m > 0).for_each(|((o, m), p)| paint(o, *p, m));
+            } else {
+                let (j0, j1, t) = tap_f((y as f32 + 0.5) * c.h as f32 / h as f32, c.h);
+                let (r0, r1) = (&c.px[j0 as usize * c.w..][..c.w], &c.px[j1 as usize * c.w..][..c.w]);
+                for ((o, m), (a, b, u)) in row.zip(&cx) {
+                    if m > 0 {
+                        let (a, b) = (*a as usize, *b as usize);
+                        paint(o, mix(mix(r0[a], r0[b], *u), mix(r1[a], r1[b], *u), t), m);
+                    }
+                }
+            }
         }
-    }
+    });
     Img { w, h, px, stencil: false }
 }
 
@@ -833,6 +844,13 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
     let rb = ((a & 0xff00ff) * s + (b & 0xff00ff) * t) >> 8 & 0xff00ff;
     let ag = ((a >> 8 & 0xff00ff) * s + (b >> 8 & 0xff00ff) * t) & 0xff00ff00;
     rb | ag
+}
+/// Las dos muestras vecinas en un eje y el peso de la segunda, como en `bilinear`.
+#[inline(always)]
+fn tap_f(x: f32, n: usize) -> (u32, u32, u32) {
+    let f = ((x - 0.5) * 256.) as i32;
+    let (i, m) = (f >> 8, n as i32 - 1);
+    (i.clamp(0, m) as u32, (i + 1).clamp(0, m) as u32, (f & 255) as u32)
 }
 #[inline(always)]
 pub fn bilinear(i: &Img, x: f32, y: f32) -> u32 {
