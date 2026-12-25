@@ -776,8 +776,9 @@ impl<'a> Render<'a> {
         }
         let res = Some(Rc::new(Dict(res)));
         let init = self.gs.clone();
-        // Un grupo de página se mezcla sobre fondo transparente, no sobre el papel.
-        let iso = self.text.is_none() && !self.doc.get(d, "Group").is_null() && res.as_deref().is_some_and(|r| self.has_blend(r));
+        // La página es un grupo aislado, lo diga o no: se mezcla sobre fondo transparente y el papel se
+        // pone al final (ISO 32000-1, 11.4.7).
+        let iso = self.text.is_none() && res.as_deref().is_some_and(|r| self.blends_in(r, &mut vec![]));
         let paper = iso.then(|| std::mem::replace(&mut self.layer, Layer::new(init.clip, 0)));
         match pipe {
             Some(p) => self.run_from(Ops::Pipe(p, Memo::default()), res.as_deref()),

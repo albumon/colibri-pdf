@@ -39,3 +39,16 @@ fn el_alfa_de_los_trazos_no_entra_en_un_grupo() {
     assert!(near(p[10 * 40 + 10], [0, 0, 255], 1), "{:?}", p[10 * 40 + 10]);
     assert!(near(p[10 * 40 + 30], [127, 127, 255], 2), "{:?}", p[10 * 40 + 30]);
 }
+
+/// El papel no entra en la mezcla: donde no hay nada pintado sale el color tal cual, tenga la página
+/// `/Group` o no, y esté la mezcla en la página o en un formulario.
+#[test]
+fn el_papel_no_se_mezcla() {
+    let half = "1 0 0 rg 0 0 10 10 re f ";
+    let gs = "/ExtGState<</D<</BM/Difference>>>>";
+    let form = (format!("/Subtype/Form/BBox[0 0 20 10]/Resources<<{gs}>>"), &b"/D gs 0 1 0 rg 0 0 20 10 re f"[..]);
+    for (c, res) in [("/D gs 0 1 0 rg 0 0 20 10 re f", gs), ("/F Do", "/XObject<</F 5 0 R>>")] {
+        let p = draw(20, 10, &(half.to_string() + c), res, &[(&form.0, form.1)]);
+        assert_eq!((p[5 * 20 + 5], p[5 * 20 + 15]), ([255, 255, 0], [0, 255, 0]), "{c}");
+    }
+}
