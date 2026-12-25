@@ -21,3 +21,15 @@ fn la_reduccion_es_por_area_exacta() {
         }
     }
 }
+
+/// Un color hecho con una imagen de un solo punto y una máscara fina: la máscara conserva su detalle.
+#[test]
+fn un_punto_con_mascara_fina() {
+    let sm = "/Subtype/Image/Width 256/Height 256/BitsPerComponent 1/ColorSpace/DeviceGray";
+    let c = "/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 6 0 R";
+    // Rayas de dos puntos: negro, papel, negro, papel…
+    let p = draw(256, 256, "q 256 0 0 256 0 0 cm /I Do Q", "/XObject<</I 5 0 R>>", &[(c, &[0]), (sm, &[0xcc; 32 * 256])]);
+    for (i, p) in p.iter().enumerate() {
+        assert_eq!(p[0], if i % 4 < 2 { 0 } else { 255 }, "{} {}", i % 256, i / 256);
+    }
+}

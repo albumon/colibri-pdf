@@ -1742,7 +1742,7 @@ impl<'a> Render<'a> {
         let h = self.doc.get2(&s.dict, "Height", "H").num().unwrap_or(1.);
         let (dw, dh) = (ctm.0[0].hypot(ctm.0[1]).max(0.5), ctm.0[2].hypot(ctm.0[3]).max(0.5));
         let known = !self.doc.get2(&s.dict, "Width", "W").is_null();
-        let scale = if known { (w / dw).min(h / dh).clamp(1. / 64., 64.) } else { 1. };
+        let scale = if known { (w / dw).min(h / dh).clamp(1e-6, 64.) } else { 1. };
         let flat = ctm.0[1].abs() < 1e-6 && ctm.0[2].abs() < 1e-6;
         let key = (s.id.0, (scale.log2() * 4.).floor() as i32 * 2 + flat as i32);
         let hit = if s.id.0 > 0 { self.c.images.borrow().iter().position(|e| e.0 == key) } else { None };
