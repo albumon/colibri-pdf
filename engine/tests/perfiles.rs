@@ -83,3 +83,22 @@ fn un_perfil_danado_no_rompe_la_pagina() {
         }
     }
 }
+
+/// El CMYK sin perfil sale con los colores de imprenta de siempre, también en una foto.
+#[test]
+fn cmyk_de_dispositivo() {
+    for (c, want) in [("0 0 1 0", [255, 242, 0]), ("1 0 0 0", [0, 174, 239]), ("0 1 0 0", [236, 0, 140]), ("0 0 0 1", [35, 31, 32]), ("0 0 0 0", [255; 3])] {
+        let got = draw(10, 10, &format!("{c} k 0 0 10 10 re f"), "", &[])[55];
+        assert!(near(got, want, 2), "{c}: {got:?} en vez de {want:?}");
+    }
+    // Con muchos puntos la foto va por la tabla rápida: tiene que dar lo mismo que el color suelto.
+    let side = 300;
+    let px: Vec<u8> = (0..side * side).flat_map(|i| [i % side * 255 / 299, i / side * 255 / 299, i % 7 * 40, i % 5 * 30].map(|v| v as u8)).collect();
+    let d = format!("/Subtype/Image/Width {side}/Height {side}/BitsPerComponent 8/ColorSpace/DeviceCMYK");
+    let p = draw(side as i32, side as i32, &format!("{side} 0 0 {side} 0 0 cm /I Do"), "/XObject<</I 5 0 R>>", &[(&d, &px)]);
+    for i in (0..p.len()).step_by(4999) {
+        let c = px[i * 4..i * 4 + 4].iter().map(|v| format!("{} ", *v as f64 / 255.)).collect::<String>();
+        let want = draw(10, 10, &format!("{c} k 0 0 10 10 re f"), "", &[])[55];
+        assert!(near(p[i], want, 8), "{c}: {:?} en vez de {want:?}", p[i]);
+    }
+}
