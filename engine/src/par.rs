@@ -7,7 +7,8 @@ use crate::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use std::sync::{mpsc, Mutex};
 
 /// Calcula f(0)..f(n), en orden; con `heavy`, repartido entre hilos. En WebAssembly, uno tras otro.
 pub fn map<T: Send>(n: usize, heavy: bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -35,6 +36,65 @@ pub fn map<T: Send>(n: usize, heavy: bool, f: impl Fn(usize) -> T + Sync) -> Vec
     });
     all.sort_unstable_by_key(|x| x.0);
     all.into_iter().map(|x| x.1).collect()
+}
+
+/// Hilos entre los que repartir una tarea.
+fn hands(heavy: bool) -> usize {
+    if heavy && !cfg!(target_arch = "wasm32") { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { 1 }
+}
+/// Aplica `f` a cada elemento con su posición; con `heavy`, repartidos entre hilos.
+pub fn each<T: Send>(v: impl Iterator<Item = T> + Send, heavy: bool, f: impl Fn(usize, T) + Sync) {
+    let n = hands(heavy);
+    if n < 2 {
+        return v.enumerate().for_each(|(i, x)| f(i, x));
+    }
+    let v = Mutex::new(v.enumerate());
+    let work = || loop {
+        let Some((i, x)) = v.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
+        f(i, x);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            s.spawn(work);
+        }
+        work();
+    });
+}
+/// Trabajo en dos pasos: `read` va por orden en un solo hilo y llena un buzón; `write` lo vacía en
+/// cualquiera. Los buzones se reutilizan.
+pub fn relay<B: Default + Send, O: Send>(jobs: impl Iterator<Item = (usize, O)>, heavy: bool, mut read: impl FnMut(usize, &mut B), write: impl Fn(&mut B, O) + Sync) {
+    let n = hands(heavy);
+    if n < 2 {
+        let mut b = B::default();
+        for (y, o) in jobs {
+            read(y, &mut b);
+            write(&mut b, o);
+        }
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel::<(B, O)>(n * 2);
+    let (back, spare) = mpsc::channel::<B>();
+    let rx = Mutex::new(rx);
+    let work = |back: mpsc::Sender<B>| loop {
+        let Ok((mut b, o)) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
+        write(&mut b, o);
+        let _ = back.send(b);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            let back = back.clone();
+            s.spawn(|| work(back));
+        }
+        for (y, o) in jobs {
+            let mut b = spare.try_recv().unwrap_or_default();
+            read(y, &mut b);
+            if tx.send((b, o)).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+        work(back);
+    });
 }
 
 /// Pinta la zona `r` de la página. Con `n` > 1 reparte franjas; `open` debe dar un documento nuevo.
@@ -183,5 +243,22 @@ mod tests {
             assert_eq!(super::map(1000, heavy, |i| i * i), (0..1000).map(|i| i * i).collect::<Vec<_>>());
         }
         assert!(super::map(0, true, |i| i).is_empty());
+    }
+    #[test]
+    fn todo_llega_a_su_sitio() {
+        for heavy in [false, true] {
+            let mut v = vec![0; 1000];
+            super::each(v.iter_mut(), heavy, |i, o| *o = i * i);
+            assert!(v.iter().enumerate().all(|(i, o)| *o == i * i));
+            let mut v = vec![0; 1000];
+            let mut sum = 0;
+            let read = |i, b: &mut Vec<usize>| {
+                sum += i;
+                b.clear();
+                b.push(sum);
+            };
+            super::relay(v.iter_mut().enumerate(), heavy, read, |b, o| *o = b[0]);
+            assert!(v.iter().enumerate().all(|(i, o)| *o == i * (i + 1) / 2));
+        }
     }
 }

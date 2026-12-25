@@ -3,7 +3,7 @@ use crate::color::Cs;
 use crate::doc::Doc;
 use crate::obj::*;
 use crate::{ccitt, jbig2, jpeg, jpx};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Img {
     pub w: usize,
@@ -27,7 +27,7 @@ struct Src {
     data: Vec<u8>,
     /// Factor ya aplicado por el códec.
     shift: u32,
-    cs: Option<Rc<Cs>>,
+    cs: Option<Arc<Cs>>,
     alpha: Option<usize>,
 }
 
@@ -114,7 +114,7 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, dep
                         }
                     }
                 }
-                Src { w: j.w, h: j.h, n: j.n, bpc: 8, data, shift: sh, cs: Some(Rc::new(c)), alpha: j.alpha }
+                Src { w: j.w, h: j.h, n: j.n, bpc: 8, data, shift: sh, cs: Some(Arc::new(c)), alpha: j.alpha }
             }
             "CCITTFaxDecode" | "CCF" => {
                 let p = ccitt::Params::from(&p, h);
@@ -149,7 +149,7 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, dep
     }
     let colors = src.n - src.alpha.is_some() as usize;
     if !stencil && cs.as_ref().is_none_or(|c| c.n() != colors) {
-        cs = src.cs.clone().filter(|c| c.n() == colors).or_else(|| Some(Rc::new(match colors { 1 | 2 => Cs::Gray, 4 => Cs::Cmyk, _ => Cs::Rgb })));
+        cs = src.cs.clone().filter(|c| c.n() == colors).or_else(|| Some(Arc::new(match colors { 1 | 2 => Cs::Gray, 4 => Cs::Cmyk, _ => Cs::Rgb })));
     }
     let r = (scale / (1u32 << src.shift) as f64).max(1.) as usize;
     let dec = doc.get2(d, "Decode", "D").arr().map(|a| doc.num_arr(a));
@@ -177,7 +177,7 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, dep
 
 /// Imagen de cientos de megabytes sin comprimir: se reduce por áreas según se descomprime, sin
 /// llegar a tenerla entera en memoria.
-fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usize) -> Option<Img> {
+fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Arc<Cs>>, r: usize) -> Option<Img> {
     let cs = cs?;
     let n = cs.n();
     let rb = w.checked_mul(n)?;
@@ -209,7 +209,7 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
     let (ow, oh) = (w.div_ceil(r), h.div_ceil(r));
     // Con paleta o tinta, la muestra no es proporcional al color: se promedian los colores.
     let lut = (n == 1 && !matches!(**cs, Cs::Gray)).then(|| (0..256).map(|v| cs.rgb(&[ramp(cs, v)])).map(|c| c[0] as u64 | (c[1] as u64) << 21 | (c[2] as u64) << 42).collect::<Vec<_>>());
-    let (on, cs) = if lut.is_some() { (3, &Rc::new(Cs::Rgb)) } else { (n, cs) };
+    let (on, cs) = if lut.is_some() { (3, &Arc::new(Cs::Rgb)) } else { (n, cs) };
     let mut red = Reduce { w, n, on, lut, r, rb, h, row: vec![], y: 0, sum: vec![0; rb], acc: vec![0; ow * on], out: Vec::with_capacity(ow * oh * on) };
     let mut rows = Rows { rb, n, png: png.then(|| (vec![], vec![])) };
     let mut pos = 0;
@@ -453,7 +453,13 @@ fn stencil_img(s: &Src, r: usize, inv: bool) -> Img {
     Img { w: ow, h: oh, px, stencil: true }
 }
 
-fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Vec<i64>>) -> Img {
+/// Puntos a partir de los que se reparte la conversión entre hilos.
+const HEAVY: usize = 1 << 19;
+/// Filas por tanda: unas pocas por hilo, para que cada una aproveche lo que va aprendiendo.
+fn tall(rows: usize) -> usize {
+    rows.div_ceil(24).max(8)
+}
+fn convert(s: &Src, r: usize, cs: &Arc<Cs>, dec: Option<Vec<f64>>, key: Option<Vec<i64>>) -> Img {
     let (ow, oh) = (s.w.div_ceil(r), s.h.div_ceil(r));
     let rb = (s.w * s.n * s.bpc).div_ceil(8);
     let n = s.n;
@@ -479,15 +485,16 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
         return Img { w: ow, h: oh, px: convert1(s, r, rb, l), stencil: false };
     }
     // Caché directa de colores ya convertidos (clave + 1 en la mitad alta).
-    let mut memo = vec![0u64; if lut.is_some() || simple || inks.is_some() || nc > 4 { 0 } else { 1 << 14 }];
-    let mut line = vec![0u8; s.w * n];
+    let memo = vec![0u64; if lut.is_some() || simple || inks.is_some() || nc > 4 { 0 } else { 1 << 14 }];
     let mut px = vec![0u32; ow * oh];
-    let mut acc = vec![[0u32; 4]; ow];
     let key = key.filter(|k| k.len() >= nc * 2);
     // Ruta directa: RGB de 8 bits a escala 1:1.
     let rgb8 = simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
     let direct = r == 1 && simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
-    for y in 0..oh {
+    let tall = tall(oh);
+    crate::par::each(px.chunks_mut(ow * tall), s.w * s.h > HEAVY, |i, px| {
+    let (mut memo, mut line, mut acc) = (memo.clone(), vec![0u8; s.w * n], vec![[0u32; 4]; ow]);
+    for (y, px) in (i * tall..).zip(px.chunks_exact_mut(ow)) {
         acc.fill([0; 4]);
         let y1 = ((y + 1) * r).min(s.h);
         for sy in y * r..y1 {
@@ -505,7 +512,7 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
                 }
             }
             if direct {
-                for (o, p) in px[y * ow..(y + 1) * ow].iter_mut().zip(line.chunks_exact(3)) {
+                for (o, p) in px.iter_mut().zip(line.chunks_exact(3)) {
                     *o = pack(p[0] as u32, p[1] as u32, p[2] as u32, 255);
                 }
                 continue;
@@ -560,9 +567,10 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
             let cnt = ((((x + 1) * r).min(s.w) - x * r) * (y1 - y * r)) as u32;
             let t = acc[x];
             let f = |v: u32| (v + cnt / 2) / cnt;
-            px[y * ow + x] = pack(f(t[0]), f(t[1]), f(t[2]), f(t[3]));
+            px[x] = pack(f(t[0]), f(t[1]), f(t[2]), f(t[3]));
         }
     }
+    });
     Img { w: ow, h: oh, px, stencil: false }
 }
 
@@ -586,12 +594,13 @@ fn convert1(s: &Src, r: usize, rb: usize, lut: &[[u8; 3]]) -> Vec<u32> {
     let b = s.bpc;
     let step = b / 8;
     let zero = vec![0u8; rb];
+    let tall = tall(oh);
+    crate::par::each(px.chunks_mut(ow * tall), s.w * s.h * b > HEAVY * 8, |i, px| {
     let mut line = vec![0u8; s.w];
     let mut cnt = vec![0u32; ow];
     let mut acc = vec![[0u32; 3]; if gray || b == 1 { 0 } else { ow }];
-    for y in 0..oh {
+    for (y, out) in (i * tall..).zip(px.chunks_exact_mut(ow)) {
         let y1 = ((y + 1) * r).min(s.h);
-        let out = &mut px[y * ow..(y + 1) * ow];
         cnt.fill(0);
         acc.fill([0; 3]);
         for sy in y * r..y1 {
@@ -679,6 +688,7 @@ fn convert1(s: &Src, r: usize, rb: usize, lut: &[[u8; 3]]) -> Vec<u32> {
             };
         }
     }
+    });
     px
 }
 
@@ -782,6 +792,24 @@ pub fn sum_cols(acc: &[u64], w: &[u16]) -> u32 {
     // Pares: muestras 0 y 1 en `lo`, 2 y 3 en `hi`.
     let g = |v: u64, k: u32| (v >> (16 + k)) as u32 & 255;
     g(lo, 0) | g(lo, 32) << 8 | g(hi, 0) << 16 | g(hi, 32) << 24
+}
+/// Las filas `cols` y columnas `rows` de la imagen, cambiadas de papel: la fila `j` del resultado es
+/// la columna `rows.start + j`.
+pub fn transposed(img: &Img, cols: std::ops::Range<usize>, rows: std::ops::Range<usize>, heavy: bool) -> Vec<u32> {
+    // Por bloques, para no saltar de línea de memoria en cada punto.
+    const SIDE: usize = 16;
+    let w = cols.len();
+    let mut px = vec![0u32; w * rows.len()];
+    crate::par::each(px.chunks_mut((w * SIDE).max(1)), heavy, |i, o| {
+        let from = rows.start + i * SIDE;
+        for k in (0..w).step_by(SIDE) {
+            for x in k..(k + SIDE).min(w) {
+                let l = &img.px[(cols.start + x) * img.w + from..][..o.len() / w];
+                l.iter().enumerate().for_each(|(j, p)| o[j * w + x] = *p);
+            }
+        }
+    });
+    px
 }
 /// Muestras vecinas y peso (0..256) para una coordenada continua.
 #[inline]

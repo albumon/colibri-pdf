@@ -2,13 +2,13 @@
 use crate::doc::Doc;
 use crate::icc::Icc;
 use crate::obj::*;
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 pub enum Func {
     Sampled { dom: Vec<f64>, range: Vec<f64>, size: Vec<usize>, enc: Vec<f64>, dec: Vec<f64>, data: Vec<f32> },
     Exp { dom: Vec<f64>, c0: Vec<f64>, c1: Vec<f64>, n: f64 },
     Stitch { dom: Vec<f64>, f: Vec<Func>, bounds: Vec<f64>, enc: Vec<f64> },
-    Ps { dom: Vec<f64>, range: Vec<f64>, code: Vec<Ps>, fast: std::cell::OnceCell<Option<std::rc::Rc<crate::ps::Program>>> },
+    Ps { dom: Vec<f64>, range: Vec<f64>, code: Vec<Ps>, fast: OnceLock<Option<Arc<crate::ps::Program>>> },
     Multi(Vec<Func>),
     Identity,
 }
@@ -133,12 +133,12 @@ impl Func {
         Self::ps(&mut l, 0)
     }
     /// Versión compilada, si es una función PostScript con tantas salidas como `n`.
-    pub fn program(&self, n: usize) -> Option<(std::rc::Rc<crate::ps::Program>, &[f64], &[f64])> {
+    pub fn program(&self, n: usize) -> Option<(Arc<crate::ps::Program>, &[f64], &[f64])> {
         let Func::Ps { dom, range, code, fast } = self else { return None };
         if range.len() != n * 2 {
             return None;
         }
-        let p = fast.get_or_init(|| crate::ps::Program::new(code, dom.len() / 2, n, dom).map(std::rc::Rc::new));
+        let p = fast.get_or_init(|| crate::ps::Program::new(code, dom.len() / 2, n, dom).map(Arc::new));
         Some((p.clone()?, dom, range))
     }
     fn ps(l: &mut Lexer, depth: u32) -> Option<Vec<Ps>> {
@@ -322,24 +322,24 @@ pub enum Cs {
     Lab { wp: [f64; 3], range: [f64; 4] },
     Icc(Icc),
     Indexed { hi: usize, table: Vec<[u8; 3]> },
-    Tint { n: usize, alt: Rc<Cs>, f: Func, none: bool },
-    Pattern(Option<Rc<Cs>>),
+    Tint { n: usize, alt: Arc<Cs>, f: Func, none: bool },
+    Pattern(Option<Arc<Cs>>),
 }
 
 fn b8(v: f64) -> u8 {
     (v.clamp(0., 1.) * 255. + 0.5) as u8
 }
 impl Cs {
-    pub fn load(doc: &Doc, o: &Obj, res: Option<&Dict>) -> Option<Rc<Cs>> {
+    pub fn load(doc: &Doc, o: &Obj, res: Option<&Dict>) -> Option<Arc<Cs>> {
         Self::load_d(doc, o, res, 0)
     }
-    fn load_d(doc: &Doc, o: &Obj, res: Option<&Dict>, depth: u32) -> Option<Rc<Cs>> {
+    fn load_d(doc: &Doc, o: &Obj, res: Option<&Dict>, depth: u32) -> Option<Arc<Cs>> {
         if depth > 8 {
             return None;
         }
         let o = doc.resolve(o);
         if let Some(n) = o.name() {
-            return Some(Rc::new(match n {
+            return Some(Arc::new(match n {
                 "DeviceGray" | "G" | "CalGray" => Cs::Gray,
                 "DeviceRGB" | "RGB" | "CalRGB" => Cs::Rgb,
                 "DeviceCMYK" | "CMYK" => Cs::Cmyk,
@@ -357,7 +357,7 @@ impl Cs {
         let a = o.arr()?;
         let at = |i: usize| a.get(i).map(|o| doc.resolve(o)).unwrap_or(Obj::Null);
         let sub = |i: usize| Self::load_d(doc, &at(i), res, depth + 1);
-        Some(Rc::new(match at(0).name()? {
+        Some(Arc::new(match at(0).name()? {
             "ICCBased" => {
                 let s = at(1);
                 let d = s.dict()?;
@@ -373,7 +373,7 @@ impl Cs {
                     return Some(c.clone());
                 }
                 // Sin perfil legible vale el espacio de dispositivo con los mismos componentes.
-                let c = Rc::new(match s.stream().and_then(|s| Icc::load(&doc.data(s), n.max(0) as usize)).filter(|i| !i.plain()) {
+                let c = Arc::new(match s.stream().and_then(|s| Icc::load(&doc.data(s), n.max(0) as usize)).filter(|i| !i.plain()) {
                     Some(i) => Cs::Icc(i),
                     None => match n {
                         1 => Cs::Gray,

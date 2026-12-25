@@ -78,6 +78,19 @@ struct Br<'a> {
 impl Br<'_> {
     #[inline(always)]
     fn fill(&mut self) {
+        // Ocho bytes de golpe, si ninguno es 0xff.
+        if let Some(b) = self.b.get(self.p..self.p + 8) {
+            let v = u64::from_be_bytes(b.try_into().unwrap());
+            if (!v).wrapping_sub(0x0101_0101_0101_0101) & v & 0x8080_8080_8080_8080 == 0 && !self.eof {
+                let k = (56 - self.n.max(0)) / 8;
+                if k > 0 {
+                    self.acc = self.acc << (8 * k) | v >> (64 - 8 * k);
+                    self.n += 8 * k;
+                    self.p += k as usize;
+                }
+                return;
+            }
+        }
         while self.n <= 48 {
             let mut v = 0;
             if !self.eof {
@@ -208,6 +221,7 @@ pub fn decode(b: &[u8], shift: u32, transform: Option<i64>) -> Option<Jpeg> {
     let mut adobe = None;
     let mut p = 0;
     let mut scans = 0;
+    let mut planes: Vec<Plane> = vec![];
     while p + 4 <= b.len() {
         if b[p] != 0xff {
             p += 1;
@@ -287,7 +301,6 @@ pub fn decode(b: &[u8], shift: u32, transform: Option<i64>) -> Option<Jpeg> {
                     c.bh = my * c.v;
                     c.rw = (w * c.h).div_ceil(8 * hmax);
                     c.rh = (h * c.v).div_ceil(8 * vmax);
-                    c.coef = vec![0; c.bw * c.bh * 64];
                 }
             }
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
@@ -312,7 +325,23 @@ pub fn decode(b: &[u8], shift: u32, transform: Option<i64>) -> Option<Jpeg> {
                 }
                 let (ss, se, a) = (*s.get(1 + n * 2)? as usize, (*s.get(2 + n * 2)? as usize).min(63), *s.get(3 + n * 2)?);
                 let mut r = Br { b, p: p + l, acc: 0, n: 0, eof: false };
-                scan(&mut r, &mut comps, &idx, &dc, &ac, prog, ss, se, (a >> 4) as i32, (a & 15) as i32, ri, (w.div_ceil(8 * hmax), h.div_ceil(8 * vmax)));
+                if scans > 0 && !planes.is_empty() {
+                    // Ya está entera: otro barrido no añade nada.
+                    p = r.p;
+                    continue;
+                }
+                let mcu = (w.div_ceil(8 * hmax), h.div_ceil(8 * vmax));
+                if !prog && scans == 0 && idx.iter().copied().eq(0..comps.len()) {
+                    planes = comps.iter().map(|c| Plane::new(c, &qt[c.tq], hmax, vmax, shift)).collect();
+                    stream(&mut r, &comps, &dc, &ac, ri, mcu, &mut planes, w * h > HEAVY);
+                    scans += 1;
+                    p = r.p;
+                    continue;
+                }
+                for c in &mut comps {
+                    c.coef.resize(c.bw * c.bh * 64, 0);
+                }
+                scan(&mut r, &mut comps, &idx, &dc, &ac, prog, ss, se, (a >> 4) as i32, (a & 15) as i32, ri, mcu);
                 scans += 1;
                 p = r.p;
                 continue;
@@ -324,7 +353,17 @@ pub fn decode(b: &[u8], shift: u32, transform: Option<i64>) -> Option<Jpeg> {
     if comps.is_empty() || scans == 0 {
         return None;
     }
-    Some(output(&comps, &qt, w, h, hmax, vmax, shift, adobe, transform))
+    if planes.is_empty() {
+        for c in &comps {
+            let mut p = Plane::new(c, &qt[c.tq], hmax, vmax, shift);
+            let band = p.band();
+            let inv = Inverse { q: &p.q, bas: &p.bas, bs: p.bs, st: p.st };
+            let rows = p.px.chunks_mut(band.max(1)).zip(c.coef.chunks_exact(c.bw.max(1) * 64));
+            crate::par::each(rows, w * h > HEAVY, |_, (o, k)| inv.row(k, o));
+            planes.push(p);
+        }
+    }
+    Some(output(&comps, &planes, w, h, shift, adobe, transform))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,35 +403,7 @@ fn scan(
                         let o = ((my * nv + v) * c.bw + mx * nh + h) * 64;
                         let bl: &mut [i16; 64] = (&mut c.coef[o..o + 64]).try_into().unwrap();
                         if !prog {
-                            let t = r.sym(hd) as i32;
-                            c.pred += r.ext(t.min(15));
-                            bl[0] = c.pred as i16;
-                            let mut k = 1;
-                            while k < 64 {
-                                if r.n < 16 {
-                                    r.fill();
-                                }
-                                let f = ha.ac[(r.acc >> (r.n - 9)) as usize & 511];
-                                if f != 0 {
-                                    r.n -= f & 15;
-                                    k += (f >> 4 & 15) as usize;
-                                    bl[ZZ[k] as usize] = (f >> 8) as i16;
-                                    k += 1;
-                                    continue;
-                                }
-                                let s = r.sym(ha) as usize;
-                                let (rr, sz) = (s >> 4, (s & 15) as i32);
-                                if sz == 0 {
-                                    if rr < 15 {
-                                        break;
-                                    }
-                                    k += 16;
-                                    continue;
-                                }
-                                k += rr;
-                                bl[ZZ[k] as usize] = r.ext(sz) as i16;
-                                k += 1;
-                            }
+                            block(r, hd, ha, &mut c.pred, bl);
                         } else if ss == 0 {
                             if ah == 0 {
                                 let t = r.sym(hd) as i32;
@@ -429,6 +440,39 @@ fn scan(
                 }
             }
         }
+    }
+}
+/// Un bloque de un barrido secuencial.
+#[inline(always)]
+fn block(r: &mut Br, hd: &Huff, ha: &Huff, pred: &mut i32, bl: &mut [i16; 64]) {
+    let t = r.sym(hd) as i32;
+    *pred += r.ext(t.min(15));
+    bl[0] = *pred as i16;
+    let mut k = 1;
+    while k < 64 {
+        if r.n < 16 {
+            r.fill();
+        }
+        let f = ha.ac[(r.acc >> (r.n - 9)) as usize & 511];
+        if f != 0 {
+            r.n -= f & 15;
+            k += (f >> 4 & 15) as usize;
+            bl[ZZ[k] as usize] = (f >> 8) as i16;
+            k += 1;
+            continue;
+        }
+        let s = r.sym(ha) as usize;
+        let (rr, sz) = (s >> 4, (s & 15) as i32);
+        if sz == 0 {
+            if rr < 15 {
+                break;
+            }
+            k += 16;
+            continue;
+        }
+        k += rr;
+        bl[ZZ[k] as usize] = r.ext(sz) as i16;
+        k += 1;
     }
 }
 fn refine(r: &mut Br, bl: &mut [i16; 64], ha: &Huff, ss: usize, se: usize, al: i32, eob: &mut i32) {
@@ -547,11 +591,23 @@ fn idct(c: &[i16], q: &[f32; 64], out: &mut [u8], st: usize) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, vmax: usize, shift: u32, adobe: Option<u8>, tr: Option<i64>) -> Jpeg {
-    let (ow, oh) = (w.div_ceil(1 << shift), h.div_ceil(1 << shift));
-    let mut planes: Vec<(Vec<u8>, usize, usize, usize)> = vec![];
-    for c in comps {
+/// Muestras de un componente, ya reducidas.
+struct Plane {
+    px: Vec<u8>,
+    st: usize,
+    /// Lo que falta por ampliar para llegar al tamaño pedido.
+    fx: usize,
+    fy: usize,
+    /// Lado de cada bloque.
+    bs: usize,
+    /// Bloques por fila.
+    bw: usize,
+    /// Cuantificación con los factores de la IDCT completa, o tal cual si se reduce.
+    q: [f32; 64],
+    bas: [[f32; 4]; 4],
+}
+impl Plane {
+    fn new(c: &Comp, q: &[u16; 64], hmax: usize, vmax: usize, shift: u32) -> Plane {
         // Los planos submuestreados pueden recuperar resolución en la propia reducción.
         let mut cs = shift;
         let (mut fx, mut fy) = (hmax / c.h, vmax / c.v);
@@ -562,60 +618,144 @@ fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, 
         }
         let bs = 8usize >> cs;
         let st = c.bw * bs;
-        let mut pl = vec![0u8; st * c.bh * bs];
-        let q = &qt[c.tq];
+        let mut p = Plane { px: vec![0u8; st * c.bh * bs], st, fx, fy, bs, bw: c.bw, q: q.map(|v| v as f32), bas: [[0.; 4]; 4] };
         if cs == 0 {
-            let mut f = [0f32; 64];
             let a: [f64; 8] = std::array::from_fn(|k| if k == 0 { 1. } else { (k as f64 * std::f64::consts::PI / 16.).cos() * std::f64::consts::SQRT_2 });
             for i in 0..64 {
-                f[i] = (q[i] as f64 * a[i / 8] * a[i % 8] / 8.) as f32;
-            }
-            for by in 0..c.bh {
-                for bx in 0..c.bw {
-                    let o = (by * c.bw + bx) * 64;
-                    idct(&c.coef[o..o + 64], &f, &mut pl[by * 8 * st + bx * 8..], st);
-                }
+                p.q[i] = (q[i] as f64 * a[i / 8] * a[i % 8] / 8.) as f32;
             }
         } else {
-            // IDCT de n×n con los coeficientes de baja frecuencia.
-            let mut bas = [[0f32; 4]; 4];
-            for (x, r) in bas.iter_mut().enumerate().take(bs) {
+            for (x, r) in p.bas.iter_mut().enumerate().take(bs) {
                 for (u, v) in r.iter_mut().enumerate().take(bs) {
                     let k = if u == 0 { 1. } else { std::f64::consts::SQRT_2 };
                     *v = (k * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / (2 * bs) as f64).cos()) as f32;
                 }
             }
-            for by in 0..c.bh {
-                for bx in 0..c.bw {
-                    let k: &[i16; 64] = c.coef[(by * c.bw + bx) * 64..][..64].try_into().unwrap();
-                    if (0..bs).all(|v| k[v * 8..v * 8 + bs].iter().enumerate().all(|(u, c)| *c == 0 || u + v == 0)) {
-                        let d = (k[0] as f32 * q[0] as f32 / 8. + 128.5).clamp(0., 255.) as u8;
-                        for y in 0..bs {
-                            pl[(by * bs + y) * st + bx * bs..][..bs].fill(d);
-                        }
-                        continue;
-                    }
-                    let mut t = [[0f32; 4]; 4];
-                    for v in 0..bs {
-                        for x in 0..bs {
-                            t[v][x] = (0..bs).map(|u| k[v * 8 + u] as f32 * q[v * 8 + u] as f32 * bas[x][u]).sum();
-                        }
-                    }
-                    for y in 0..bs {
-                        for x in 0..bs {
-                            let s: f32 = (0..bs).map(|v| t[v][x] * bas[y][v]).sum();
-                            pl[(by * bs + y) * st + bx * bs + x] = (s / 8. + 128.5).clamp(0., 255.) as u8;
-                        }
-                    }
+        }
+        p
+    }
+    /// Bytes de una fila de bloques.
+    fn band(&self) -> usize {
+        self.st * self.bs
+    }
+}
+/// Lo que hace falta para pasar una fila de bloques a muestras, sin tener cogido el plano.
+#[derive(Clone, Copy)]
+struct Inverse<'a> {
+    q: &'a [f32; 64],
+    bas: &'a [[f32; 4]; 4],
+    bs: usize,
+    st: usize,
+}
+impl Inverse<'_> {
+    fn row(&self, coef: &[i16], out: &mut [u8]) {
+        let (q, bs, st) = (self.q, self.bs, self.st);
+        if bs == 8 {
+            for (bx, k) in coef.chunks_exact(64).enumerate() {
+                idct(k, q, &mut out[bx * 8..], st);
+            }
+            return;
+        }
+        // IDCT de n×n con los coeficientes de baja frecuencia.
+        for (bx, k) in coef.chunks_exact(64).enumerate() {
+            let k: &[i16; 64] = k.try_into().unwrap();
+            if (0..bs).all(|v| k[v * 8..v * 8 + bs].iter().enumerate().all(|(u, c)| *c == 0 || u + v == 0)) {
+                let d = (k[0] as f32 * q[0] / 8. + 128.5).clamp(0., 255.) as u8;
+                for y in 0..bs {
+                    out[y * st + bx * bs..][..bs].fill(d);
+                }
+                continue;
+            }
+            let mut t = [[0f32; 4]; 4];
+            for v in 0..bs {
+                for x in 0..bs {
+                    t[v][x] = (0..bs).map(|u| k[v * 8 + u] as f32 * q[v * 8 + u] * self.bas[x][u]).sum();
+                }
+            }
+            for y in 0..bs {
+                for x in 0..bs {
+                    let s: f32 = (0..bs).map(|v| t[v][x] * self.bas[y][v]).sum();
+                    out[y * st + bx * bs + x] = (s / 8. + 128.5).clamp(0., 255.) as u8;
                 }
             }
         }
-        planes.push((pl, st, fx, fy));
     }
+}
+/// Puntos a partir de los que se reparte el trabajo entre hilos.
+const HEAVY: usize = 1 << 19;
+/// Barrido secuencial con todos los componentes: cada tanda de filas pasa a muestras en cuanto se
+/// lee, sin guardar los coeficientes de toda la imagen.
+fn stream(r: &mut Br, comps: &[Comp], dc: &[Option<Huff>; 4], ac: &[Option<Huff>; 4], ri: usize, mcu: (usize, usize), planes: &mut [Plane], heavy: bool) {
+    let empty = Huff::new(&[0; 16], &[]);
+    let single = comps.len() == 1;
+    let (mw, mh) = if single { (comps[0].rw, comps[0].rh) } else { mcu };
+    // Bloques de cada componente por unidad.
+    let per: Vec<(usize, usize)> = comps.iter().map(|c| if single { (1, 1) } else { (c.h, c.v) }).collect();
+    let tabs: Vec<(&Huff, &Huff)> = comps.iter().map(|c| (dc[c.td].as_ref().unwrap_or(&empty), ac[c.ta].as_ref().unwrap_or(&empty))).collect();
+    // Dónde empieza en la tanda cada componente, y cuánto ocupa su fila de unidades.
+    let sizes: Vec<usize> = planes.iter().zip(&per).map(|(p, n)| p.bw * n.1 * 64).collect();
+    let total: usize = sizes.iter().sum();
+    let lines = planes.iter().zip(&per).map(|(p, n)| (p.px.len() / p.band().max(1)).div_ceil(n.1)).max().unwrap_or(0);
+    let tall = if heavy { 4 } else { 1 };
+    let mut invs = vec![];
+    let mut outs = vec![];
+    for (p, n) in planes.iter_mut().zip(&per) {
+        let band = p.band();
+        invs.push(Inverse { q: &p.q, bas: &p.bas, bs: p.bs, st: p.st });
+        outs.push(p.px.chunks_mut((band * n.1 * tall).max(1)));
+    }
+    let mut pred = vec![0i32; comps.len()];
+    let (mut cnt, mut done) = (0, false);
+    // Lee una tanda de filas de unidades.
+    let read = |from: usize, buf: &mut Vec<i16>| {
+        buf.clear();
+        buf.resize(total * tall, 0);
+        for (my, buf) in (from..mh.min(from + tall)).zip(buf.chunks_exact_mut(total)) {
+            for mx in 0..mw {
+                if ri > 0 && cnt == ri {
+                    r.restart();
+                    cnt = 0;
+                    pred.fill(0);
+                }
+                cnt += 1;
+                done |= r.eof && r.n <= 0 && ri == 0;
+                if done {
+                    return;
+                }
+                let mut at = 0;
+                for (i, &(nh, nv)) in per.iter().enumerate() {
+                    let row = sizes[i] / nv;
+                    for v in 0..nv {
+                        for h in 0..nh {
+                            let o = at + v * row + (mx * nh + h) * 64;
+                            block(r, tabs[i].0, tabs[i].1, &mut pred[i], (&mut buf[o..o + 64]).try_into().unwrap());
+                        }
+                    }
+                    at += sizes[i];
+                }
+            }
+            let _ = my;
+        }
+    };
+    let write = |buf: &mut Vec<i16>, outs: Vec<&mut [u8]>| {
+        let mut at = 0;
+        for ((inv, out), (size, n)) in invs.iter().zip(outs).zip(sizes.iter().zip(&per)) {
+            for (l, out) in out.chunks_mut((inv.st * inv.bs).max(1)).enumerate() {
+                let o = l / n.1 * total + at + l % n.1 * (size / n.1);
+                inv.row(&buf[o..o + size / n.1], out);
+            }
+            at += size;
+        }
+    };
+    let jobs = (0..lines).step_by(tall).map(|y| (y, outs.iter_mut().filter_map(|o| o.next()).collect()));
+    crate::par::relay(jobs, heavy, read, write);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn output(comps: &[Comp], planes: &[Plane], w: usize, h: usize, shift: u32, adobe: Option<u8>, tr: Option<i64>) -> Jpeg {
+    let (ow, oh) = (w.div_ceil(1 << shift), h.div_ceil(1 << shift));
     let n = comps.len();
     let mut data = vec![0u8; ow * oh * n];
-    let mut rows = vec![vec![0u8; ow + 16]; n];
-    let mut sum = vec![];
     let ids: Vec<u8> = comps.iter().map(|c| c.id).collect();
     let ycc = match (n, adobe, tr) {
         (3, Some(t), _) => t != 0,
@@ -625,8 +765,8 @@ fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, 
         (4, None, Some(t)) => t != 0,
         _ => false,
     };
-    for y in 0..oh {
-        for (k, (pl, st, fx, fy)) in planes.iter().enumerate() {
+    let line = |y: usize, o: &mut [u8], rows: &mut [Vec<u8>], sum: &mut Vec<u16>| {
+        for (k, Plane { px: pl, st, fx, fy, .. }) in planes.iter().enumerate() {
             let ph = pl.len() / st;
             let r = &mut rows[k];
             if *fx == 1 && *fy == 1 {
@@ -656,7 +796,6 @@ fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, 
                 }
             }
         }
-        let o = &mut data[y * ow * n..(y + 1) * ow * n];
         if n == 1 {
             o.copy_from_slice(&rows[0][..ow]);
         } else if ycc {
@@ -669,7 +808,7 @@ fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, 
                     p[1] = c(yy - 22554 * cb - 46802 * cr);
                     p[2] = c(yy + 116130 * cb);
                 }
-                continue;
+                return;
             }
             for x in 0..ow {
                 let (yy, cb, cr) = (rows[0][x] as i32 * 65536 + 32768, rows[1][x] as i32 - 128, rows[2][x] as i32 - 128);
@@ -689,6 +828,14 @@ fn output(comps: &[Comp], qt: &[[u16; 64]; 4], w: usize, h: usize, hmax: usize, 
                 o.chunks_exact_mut(n).zip(r).for_each(|(o, v)| o[k] = *v);
             }
         }
-    }
+    };
+    const TALL: usize = 32;
+    crate::par::each(data.chunks_mut((ow * n * TALL).max(1)), ow * oh > HEAVY, |i, o| {
+        let mut rows = vec![vec![0u8; ow + 16]; n];
+        let mut sum = vec![];
+        for (y, o) in o.chunks_exact_mut(ow * n).enumerate() {
+            line(i * TALL + y, o, &mut rows, &mut sum);
+        }
+    });
     Jpeg { w: ow, h: oh, n, data }
 }
