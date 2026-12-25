@@ -144,5 +144,5 @@ El código de Colibrí tiene licencia MIT (`LICENSE`).
 
 - Tipografías de sustitución de Foxit, tomadas de PDFium: BSD de 3 cláusulas (`engine/data/LICENSE_FOXIT`).
 - Aproximación polinómica de CMYK a RGB de pdf.js: Apache 2.0, Mozilla Foundation (`engine/data/LICENSE_PDFJS`).
-- CMaps predefinidos chinos, japoneses y coreanos de Adobe: BSD de 3 cláusulas (`engine/data/LICENSE_CMAPS`).
 - Instrument Sans: SIL Open Font License 1.1 (`web/LICENSE_INSTRUMENT_SANS`).
+- CMaps predefinidos chinos, japoneses y coreanos de Adobe: BSD de 3 cláusulas (`engine/data/LICENSE_CMAPS`).
