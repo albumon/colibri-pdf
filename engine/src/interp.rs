@@ -1509,9 +1509,10 @@ impl<'a> Render<'a> {
                     self.blit_layer(&l, self.gs.fa);
                 }
             } else {
-                let base = if grp.dict().is_some() { ctm } else { self.base };
-                // La matriz base de los patrones es la del contenido que los usa.
-                let _ = base;
+                if grp.dict().is_some() {
+                    // Un grupo empieza con los trazos opacos: su alfa es solo para objetos sueltos.
+                    self.gs.sa = 1.;
+                }
                 self.sub(&b, res, ctm);
             }
             self.depth -= 1;
