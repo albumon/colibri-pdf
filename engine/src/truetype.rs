@@ -13,6 +13,7 @@ pub struct TrueType {
     cmaps: Vec<(u16, u16, usize)>,
     pub names: HashMap<String, u16>,
     /// Dónde empieza `glyf` en el archivo, si se lee a trozos.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     far: usize,
 }
 
