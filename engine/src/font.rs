@@ -7,7 +7,7 @@ use crate::obj::*;
 use crate::raster::{Mat, Path, Seg};
 use crate::truetype::TrueType;
 use crate::type1::Type1;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 enum Prog {
@@ -55,6 +55,9 @@ pub struct Font {
     rev: RefCell<Option<HashMap<u32, u32>>>,
     /// Texto de cada código ya visto.
     letters: RefCell<HashMap<u32, Option<Rc<crate::text::Letter>>>>,
+    /// Lo que cubre cada carácter y el mayor de los avances; NaN si aún no se ha mirado.
+    inks: RefCell<Vec<f32>>,
+    wide: Cell<f64>,
 }
 
 pub struct Char {
@@ -135,6 +138,8 @@ impl Font {
             cache: Default::default(),
             rev: Default::default(),
             letters: Default::default(),
+            inks: Default::default(),
+            wide: Cell::new(f64::NAN),
         };
         if let o @ Obj::Stream(_) = doc.get(d, "ToUnicode") {
             f.touni = CMap::load(doc, &o);
@@ -359,6 +364,29 @@ impl Font {
             };
             f(Char { code, cid, w, v, space: n == 1 && code == 32 });
         }
+    }
+    /// El mayor avance de sus caracteres, en unidades em.
+    pub fn widest(&self) -> f64 {
+        if self.wide.get().is_nan() {
+            self.wide.set(self.widths.values().fold(self.dw.abs(), |a, w| a.max(w.abs())));
+        }
+        self.wide.get()
+    }
+    /// Tinta de un carácter: la superficie que cubre, en unidades em. De los que
+    /// dibuja el sistema no se sabe, y se les supone la de una letra normal.
+    pub fn ink(&self, c: &Char) -> f32 {
+        let mut t = self.inks.borrow_mut();
+        let i = c.cid.min(0xffff) as usize;
+        if t.len() <= i {
+            t.resize(i + 1, f32::NAN);
+        }
+        if t[i].is_nan() {
+            t[i] = match &*self.glyph(c) {
+                Glyph::Path(p) => crate::raster::area(p).abs() as f32,
+                Glyph::Host(_) => 0.3,
+            };
+        }
+        t[i]
     }
     /// Texto limpio de un código, compartido entre apariciones.
     pub fn letter(&self, c: &Char) -> Option<Rc<crate::text::Letter>> {

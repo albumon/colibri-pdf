@@ -966,20 +966,32 @@ impl<'a> Render<'a> {
             || any(&x, &|d| ["SMask", "Group"].iter().any(|k| !self.doc.get(d, k).is_null()))
     }
     /// ¿Queda fuera del recorte un relleno con esta caja? Con holgura, por lo que se ensanchan los finos.
-    fn beyond(&self, b: [f64; 4]) -> bool {
-        let (b, c) = (self.gs.ctm.bbox(b), self.gs.clip);
-        c.empty() || b[2] < c.x0 as f64 - 2. || b[0] > c.x1 as f64 + 2. || b[3] < c.y0 as f64 - 2. || b[1] > c.y1 as f64 + 2.
+    fn beyond(&self, b: [f64; 4], reach: f64) -> bool {
+        let (b, c, e) = (self.gs.ctm.bbox(b), self.gs.clip, reach + 2.);
+        c.empty() || b[2] < c.x0 as f64 - e || b[0] > c.x1 as f64 + e || b[3] < c.y0 as f64 - e || b[1] > c.y1 as f64 + e
     }
-    /// ¿Queda por completo encima o debajo del recorte el renglón horizontal que empieza en `tm`?
-    fn beyond_line(&self, tm: &Mat) -> bool {
+    /// Lo que un trazo puede apartarse de su línea, en píxeles; infinito si la matriz deforma y no se
+    /// puede medir en espacio de usuario.
+    fn reach(&self) -> f64 {
+        let (m, l) = (&self.gs.ctm.0, &self.gs.line);
+        let (a, b) = (m[0] * m[0] + m[1] * m[1], m[2] * m[2] + m[3] * m[3]);
+        let even = (a - b).abs() <= a * 1e-9 && (m[0] * m[2] + m[1] * m[3]).abs() <= a * 1e-9;
+        if even { (l.width * a.sqrt()).max(self.rs.pixel) * l.miter.max(2.) } else { f64::INFINITY }
+    }
+    /// ¿Queda por completo encima o debajo del recorte el texto que empieza en `tm`? `n`: sus bytes y
+    /// lo que suman sus ajustes, en milésimas.
+    fn beyond_line(&self, tm: &Mat, n: [f64; 2]) -> bool {
         let g = &self.gs;
-        if g.mode >= 4 || g.font.as_ref().is_none_or(|f| f.vertical || f.type3.is_some()) {
-            return false;
-        }
+        let Some(f) = g.font.as_ref().filter(|f| g.mode < 4 && !f.vertical && f.type3.is_none()) else { return false };
         let m = Mat([g.size * g.tz, 0., 0., g.size, 0., g.rise]).then(tm).then(&g.ctm);
-        let ext = m.0[0].hypot(m.0[1]).max(m.0[2].hypot(m.0[3])) * 2.5;
+        let mut ext = slant(m.0[0], m.0[1]).max(slant(m.0[2], m.0[3])) * 2.5;
+        if m.0[1] != 0. {
+            // Inclinado: lo más que puede subir o bajar de punta a punta.
+            let t = tm.then(&g.ctm);
+            ext += ((n[0] * f.widest() + n[1] / 1000.) * g.size.abs() + n[0] * (g.tc.abs() + g.tw.abs())) * g.tz.abs() * t.0[1].abs();
+        }
         let (y, r) = (m.0[5], g.clip);
-        m.0[1] == 0. && (y + ext < r.y0 as f64 || y - ext > r.y1 as f64)
+        y + ext < r.y0 as f64 || y - ext > r.y1 as f64
     }
     fn fill(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
         if self.gs.clip.empty() {
@@ -1916,12 +1928,15 @@ impl<'a> Render<'a> {
         let ctm = self.gs.ctm;
         let vis = self.hidden == 0;
         let f = font.clone();
-        if self.text.is_none() && self.beyond_line(tm) {
+        if self.text.is_none() && self.beyond_line(tm, [s.len() as f64, 0.]) {
             // Solo avanza.
             font.chars(s, |c| {
                 let adv = (c.w * size + tc + if c.space { tw } else { 0. }) * tz;
                 *tm = Mat([1., 0., 0., 1., adv, 0.]).then(tm);
             });
+            return;
+        }
+        if vis && self.speck(&font, s, tm) {
             return;
         }
         font.chars(s, |c| {
@@ -1937,6 +1952,48 @@ impl<'a> Render<'a> {
             }
             *tm = if f.vertical { Mat([1., 0., 0., 1., 0., adv]) } else { Mat([1., 0., 0., 1., adv, 0.]) }.then(tm);
         });
+    }
+    /// Texto de menos de medio píxel de alto: no hay letras que ver, solo cuánto oscurecen. Se suma la
+    /// tinta de los caracteres que caen en cada píxel y se pinta de una vez. Devuelve si lo ha hecho.
+    fn speck(&mut self, f: &Font, s: &[u8], tm: &mut Mat) -> bool {
+        let g = &self.gs;
+        let to = tm.then(&g.ctm);
+        let (vx, vy) = ((to.0[0] * g.tz, to.0[1] * g.tz), (to.0[2], to.0[3]));
+        let em = slant(vx.0, vx.1).max(slant(vy.0, vy.1)) * g.size.abs();
+        let plain = g.mask.is_none() && g.smask.is_none() && g.blend == Blend::Normal && g.tr.is_none() && g.fill.pat.is_none();
+        if !(em < 0.5) || !plain || g.mode != 0 || f.vertical || f.type3.is_some() || self.text.is_some() {
+            return false;
+        }
+        let (size, tz, tc, tw, clip) = (g.size, g.tz, g.tc, g.tw, g.clip);
+        let col = mul(Self::solid(&g.fill), (g.fa.clamp(0., 1.) * 255. + 0.5) as u32);
+        // Cada letra cuenta en su centro, a un tercio de la altura del cuerpo.
+        let up = size / 3. + g.rise;
+        let (x0, y0) = (to.0[4] + vy.0 * up, to.0[5] + vy.1 * up);
+        let det = (vx.0 * vy.1 - vx.1 * vy.0).abs() * size * size;
+        let (mut adv, mut ink, mut at) = (0., 0f64, (i32::MIN, i32::MIN));
+        let layer = &mut self.layer;
+        let mut flush = |at: (i32, i32), ink: f64| {
+            let a = (ink.min(1.) * 255. + 0.5) as u32;
+            if a > 0 && at.0 >= clip.x0 && at.0 < clip.x1 && at.1 >= clip.y0 && at.1 < clip.y1 {
+                let d = &mut layer.row(at.1, at.0, at.0 + 1)[0];
+                let c = mul(col, a);
+                *d = c + mul(*d, 255 - (c >> 24));
+            }
+        };
+        f.chars(s, |c| {
+            let w = c.w * size;
+            let u = adv + w / 2.;
+            let q = ((x0 + vx.0 * u).floor() as i32, (y0 + vx.1 * u).floor() as i32);
+            if q != at {
+                flush(at, ink);
+                (at, ink) = (q, 0.);
+            }
+            ink += f.ink(&c) as f64 * det;
+            adv += w + tc + if c.space { tw } else { 0. };
+        });
+        flush(at, ink);
+        *tm = Mat([1., 0., 0., 1., adv * tz, 0.]).then(tm);
+        true
     }
     #[allow(clippy::too_many_arguments)]
     fn record(&mut self, f: &Font, c: &Char, m: &Mat, tm: &Mat, ctm: &Mat, size: f64, tz: f64) {
@@ -2301,6 +2358,8 @@ impl<'a> Render<'a> {
         let mut path: Path = vec![];
         let mut cur = (0., 0.);
         let mut wclip: Option<bool> = None;
+        // Alcance de los trazos del trazado en curso, si ha hecho falta.
+        let mut reach: Option<f64> = None;
         let (mut tm, mut tlm) = (Mat::ID, Mat::ID);
         let mut tclip: Path = vec![];
         let base_depth = self.stack.len();
@@ -2312,8 +2371,20 @@ impl<'a> Render<'a> {
             if let Ops::Pipe(r, _) = &mut l {
                 if let Some(k) = r.mark() {
                     let out = st.is_empty() && match k {
-                        Mark::Fill(b) => path.is_empty() && self.beyond(b),
-                        Mark::Show(m, rel) => self.text.is_none() && self.beyond_line(&if rel { Mat(m).then(&tlm) } else { Mat(m) }),
+                        Mark::Sub(b, len) => {
+                            let reach = *reach.get_or_insert_with(|| self.reach());
+                            let out = self.beyond(b, reach);
+                            if out {
+                                if self.rs.unseen.len == 0. {
+                                    // Que no parezca que el trazado solo tiene lo que queda.
+                                    path.push(Seg::M(b[0], b[1]));
+                                }
+                                self.rs.unseen.add(b, len);
+                            }
+                            out
+                        }
+                        Mark::Fill(b) => path.is_empty() && self.beyond(b, 0.),
+                        Mark::Show(m, rel, n) => self.text.is_none() && self.beyond_line(&if rel { Mat(m).then(&tlm) } else { Mat(m) }, n),
                     };
                     if out {
                         r.skip();
@@ -2412,6 +2483,8 @@ impl<'a> Render<'a> {
                         self.clip(&path, &m, eo);
                     }
                     path.clear();
+                    reach = None;
+                    self.rs.unseen = raster::Unseen::NONE;
                 }
                 // --- color ---
                 b"g" | b"G" => self.set_color(op == b"G", Rc::new(Cs::Gray), &[n(0)], None),

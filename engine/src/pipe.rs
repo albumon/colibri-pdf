@@ -32,9 +32,12 @@ const LOW: u64 = (1 << 48) - 1;
 pub enum Mark {
     /// Un trazado que solo se rellena, con su caja en espacio de usuario.
     Fill([f64; 4]),
+    /// Un subtrazado cerrado de un trazado con muchos: su caja y su longitud, en espacio de usuario.
+    Sub([f64; 4], f64),
     /// Colocar el renglón con esta matriz (o, si es relativo, con este desplazamiento) y mostrar un
-    /// solo texto antes de cerrar el objeto de texto.
-    Show([f64; 6], bool),
+    /// solo texto antes de cerrar el objeto de texto. Al final, los bytes del texto y lo que suman
+    /// sus ajustes, en milésimas.
+    Show([f64; 6], bool, [f64; 2]),
 }
 #[derive(Default)]
 struct Chunk {
@@ -43,6 +46,30 @@ struct Chunk {
     /// Primer elemento de cada marca y primero de después, por orden.
     marks: Vec<(usize, usize, Mark)>,
 }
+struct Sub {
+    at: usize,
+    b: [f64; 4],
+    len: f64,
+    start: (f64, f64),
+    p: (f64, f64),
+    closed: bool,
+}
+impl Sub {
+    /// Añade un tramo con estos puntos. Una curva cuenta entre su cuerda y su polígono de control.
+    fn add(&mut self, q: &[f64]) {
+        let far = |a: (f64, f64), b: (f64, f64)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let (from, mut t) = (self.p, 0.);
+        for q in q.chunks_exact(2) {
+            let (b, q) = (&mut self.b, (q[0], q[1]));
+            *b = [b[0].min(q.0), b[1].min(q.1), b[2].max(q.0), b[3].max(q.1)];
+            t += far(self.p, q);
+            self.p = q;
+        }
+        self.len += if q.len() > 2 { (far(from, self.p) + t) / 2. } else { t };
+    }
+}
+/// Con menos subtrazados no compensa anunciarlos.
+const MANY: usize = 8;
 /// Convierte texto en elementos y busca marcas en ellos.
 struct Split {
     out: Chunk,
@@ -55,15 +82,22 @@ struct Split {
     clean: bool,
     /// Trazado en curso: dónde empieza y qué caja lleva.
     fill: Option<(usize, [f64; 4])>,
+    /// Subtrazado en curso, si se entiende entero.
+    sub: Option<Sub>,
+    /// Los ya cerrados del trazado en curso: solo se anuncian si son muchos.
+    subs: Vec<(usize, usize, Mark)>,
+    many: bool,
     /// Renglón en curso: dónde empieza, cómo se coloca y si ya se ha mostrado el texto.
-    show: Option<(usize, [f64; 6], bool, bool)>,
+    show: Option<(usize, [f64; 6], bool, Option<[f64; 2]>)>,
+    /// Largo del último texto o lista de textos.
+    size: [f64; 2],
     /// Dentro de un objeto de texto.
     text: bool,
 }
 impl Split {
     fn new(first: bool) -> Split {
         let out = Chunk { t: Vec::with_capacity(TOKENS), ..Default::default() };
-        Split { out, names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, show: None, text: false }
+        Split { out, names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, sub: None, subs: vec![], many: false, show: None, size: [0.; 2], text: false }
     }
     /// Cierra el trozo y empieza otro; lo que estuviera a medias queda sin marca.
     fn take(&mut self) -> Chunk {
@@ -87,6 +121,7 @@ impl Split {
                 return true;
             }
             Obj::Str(b) if b.len() < 1 << 31 => {
+                self.size = [b.len() as f64, 0.];
                 let at = self.out.rest.len() as u64;
                 self.out.rest.extend((b.len() as u32).to_le_bytes());
                 self.out.rest.extend_from_slice(b);
@@ -96,6 +131,12 @@ impl Split {
                 if let Obj::Op(..) = o {
                     self.note(b"");
                     self.arg = self.out.t.len() + 1;
+                }
+                if let Obj::Arr(a) = o {
+                    self.size = a.iter().fold([0.; 2], |t, o| match o {
+                        Obj::Str(b) => [t[0] + b.len() as f64, t[1]],
+                        o => [t[0], t[1] + o.num().unwrap_or(0.).abs()],
+                    });
                 }
                 let rest = &mut self.out.rest;
                 let name = matches!(o, Obj::Name(_));
@@ -128,6 +169,59 @@ impl Split {
         }
         o.iter().all(|v| v.is_finite()).then_some(o)
     }
+    /// Acaba el subtrazado en curso, que llega hasta el elemento `end`.
+    fn cut(&mut self, end: usize) {
+        let Some(s) = self.sub.take().filter(|s| s.closed) else { return };
+        self.subs.push((s.at, end, Mark::Sub(s.b, s.len)));
+        if self.subs.len() > MANY || self.many {
+            (self.many, self.fill) = (true, None);
+            self.out.marks.append(&mut self.subs);
+        }
+    }
+    /// Sigue los subtrazados. `p`: los puntos de la orden, si es de trazado y se entiende.
+    #[inline]
+    fn follow(&mut self, op: &[u8], p: Option<&[f64]>) {
+        let new = |at, p: (f64, f64)| Sub { at, b: [p.0, p.1, p.0, p.1], len: 0., start: p, p, closed: false };
+        match (op, p) {
+            (b"m", Some(p)) => {
+                self.cut(self.arg);
+                self.sub = Some(new(self.arg, (p[0], p[1])));
+            }
+            (b"re", Some(p)) => {
+                self.cut(self.arg);
+                let mut s = new(self.arg, (p[0], p[1]));
+                s.add(&p[2..]);
+                (s.closed, s.len) = (true, 2. * ((p[2] - p[0]).abs() + (p[3] - p[1]).abs()));
+                self.sub = Some(s);
+            }
+            (b"l" | b"c" | b"v" | b"y", Some(p)) => match self.sub.as_mut().filter(|s| !s.closed) {
+                Some(s) => {
+                    if op == b"v" {
+                        s.add(&[s.p.0, s.p.1, p[0], p[1], p[2], p[3]]);
+                    } else if op == b"y" {
+                        s.add(&[p[0], p[1], p[2], p[3], p[2], p[3]]);
+                    } else {
+                        s.add(p);
+                    }
+                }
+                None => self.sub = None,
+            },
+            (b"h", Some(_)) => {
+                if let Some(s) = &mut self.sub {
+                    s.add(&[s.start.0, s.start.1]);
+                    s.closed = true;
+                }
+            }
+            _ => {
+                if matches!(op, b"S" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"n") {
+                    self.cut(self.arg);
+                }
+                self.sub = None;
+                self.subs.clear();
+                self.many = false;
+            }
+        }
+    }
     #[inline]
     fn note(&mut self, op: &[u8]) {
         let end = self.out.t.len();
@@ -141,6 +235,7 @@ impl Split {
             b"h" => none.then_some(([0.; 6], 0)),
             _ => None,
         };
+        self.follow(op, pts.as_ref().map(|p| &p.0[..2 * p.1]));
         match op {
             b"m" | b"l" | b"v" | b"y" | b"re" | b"c" | b"h" => {
                 if self.clean && matches!(op, b"m" | b"re") {
@@ -170,18 +265,27 @@ impl Split {
         // Renglones.
         self.text = self.text && op != b"ET" || op == b"BT";
         self.show = match op {
-            b"Tm" if self.text => self.nums::<6>().map(|m| (self.arg, m, false, false)),
-            b"Td" if self.text => self.nums::<2>().map(|d| (self.arg, [1., 0., 0., 1., d[0], d[1]], true, false)),
-            b"Tj" | b"TJ" if end == self.arg + 1 => self.show.filter(|s| !s.3).map(|s| (s.0, s.1, s.2, true)),
+            b"Tm" if self.text => self.nums::<6>().map(|m| (self.arg, m, false, None)),
+            b"Td" if self.text => self.nums::<2>().map(|d| (self.arg, [1., 0., 0., 1., d[0], d[1]], true, None)),
+            b"Tj" | b"TJ" if end == self.arg + 1 => self.show.filter(|s| s.3.is_none()).map(|s| (s.0, s.1, s.2, Some(self.size))),
             b"ET" => {
-                if let (Some((at, m, rel, true)), true) = (self.show, none) {
-                    self.out.marks.push((at, end, Mark::Show(m, rel)));
+                if let (Some((at, m, rel, Some(n))), true) = (self.show, none) {
+                    self.out.marks.push((at, end, Mark::Show(m, rel, n)));
                 }
                 None
             }
             _ => None,
         };
     }
+}
+/// ¿Hay algún signo que pueda cambiar algo, o ser el principio de una palabra que lo cambie? Está
+/// escrito sin saltos para que mire muchos a la vez.
+#[inline(always)]
+fn odd(b: &[u8; 32]) -> bool {
+    let eq = |c: u8, k: u8| (c == k) as u8;
+    b.iter().fold(0u8, |a, &c| {
+        a | eq(c & 0xfe, b'(') | eq(c, b'%') | eq(c & 0xfd, b'<') | eq(c & 0xfd, b'[' & 0xfd) | eq(c, b'\\') | (c >= b'{') as u8 | eq(c, b'e') | eq(c, b's')
+    }) != 0
 }
 /// Busca en el texto, según llega, sitios donde partirlo: un blanco fuera de cadenas, comentarios,
 /// listas y diccionarios.
@@ -196,10 +300,39 @@ struct Cutter {
     nest: Vec<u8>,
 }
 impl Cutter {
-    /// False si hay algo tan raro que no se puede asegurar cómo lo leerá el lector normal.
-    fn scan(&mut self, t: &[u8]) -> bool {
+    /// Mira hasta `to`, más o menos. False si hay algo tan raro que no se puede asegurar cómo lo
+    /// leerá el lector normal.
+    fn scan(&mut self, t: &[u8], to: usize) -> bool {
+        // Tramo sin nada especial que se ha saltado, con sus blancos sin mirar.
+        let mut flat = 0..0;
+        let mut ok = true;
         // Hasta el penúltimo: algunos signos van de dos en dos.
-        while self.p + 8 < t.len() {
+        while ok && self.p < to && self.p + 8 < t.len() {
+            if self.str == 0 && !self.hex && !self.note && self.nest.is_empty() {
+                // Casi todo son cifras y blancos: de 32 en 32.
+                let from = self.p;
+                while let Some(b) = t.get(self.p..self.p + 32) {
+                    if odd(b.try_into().unwrap()) {
+                        break;
+                    }
+                    self.p += 32;
+                }
+                if self.p > from {
+                    flat = from..self.p;
+                    continue;
+                }
+            }
+            // El bloque que tiene algo especial, de uno en uno.
+            let end = (self.p + 32).min(t.len() - 8);
+            ok = self.slow(t, end);
+        }
+        if let Some(k) = t[flat.clone()].iter().rposition(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t')) {
+            self.cut = self.cut.max(flat.start + k + 1);
+        }
+        ok
+    }
+    fn slow(&mut self, t: &[u8], end: usize) -> bool {
+        while self.p < end {
             let c = t[self.p];
             self.p += 1;
             if self.str > 0 {
@@ -358,18 +491,28 @@ impl Pipe {
             let mut cut = Cutter::default();
             let mut fine = true;
             for b in rx {
-                text.extend_from_slice(&b);
-                fine = fine && cut.scan(&text);
-                if fine && text.len() >= TEXT && cut.cut > 0 {
-                    let rest = text.split_off(cut.cut);
-                    let piece = std::mem::replace(&mut text, rest);
-                    cut.p -= cut.cut;
-                    cut.cut = 0;
-                    if self.s.lock().unwrap().end || tx.send((n, piece)).is_err() {
-                        return;
-                    }
-                    n += 1;
+                if text.is_empty() {
+                    text = b;
+                } else {
+                    text.extend_from_slice(&b);
                 }
+                // Lo ya enviado de `text`.
+                let mut from = 0;
+                while fine && cut.p + 8 < text.len() {
+                    let to = (from + TEXT).max(cut.p + 1);
+                    fine = cut.scan(&text, to);
+                    if fine && cut.p >= to && cut.cut > from {
+                        let piece = text[from..cut.cut].to_vec();
+                        from = cut.cut;
+                        if self.s.lock().unwrap().end || tx.send((n, piece)).is_err() {
+                            return;
+                        }
+                        n += 1;
+                    }
+                }
+                text.drain(..from);
+                cut.p -= from;
+                cut.cut = cut.cut.saturating_sub(from);
             }
             let _ = tx.send((n, text));
             drop(tx);
@@ -382,7 +525,7 @@ pub fn feed(d: &Doc, page: usize, tx: std::sync::mpsc::SyncSender<Vec<u8>>) {
     let Some(p) = d.page(page) else { return };
     let one = |o: &Obj| {
         if let Obj::Stream(s) = d.resolve(o) {
-            d.data_chunks(&s, &mut |b| b.chunks(1 << 20).all(|b| tx.send(b.to_vec()).is_ok()));
+            d.data_chunks(&s, &mut |b| tx.send(b).is_ok());
             let _ = tx.send(vec![b'\n']);
         }
     };
@@ -408,6 +551,10 @@ impl Reader {
     /// La marca que empieza en el elemento que toca leer. Se ofrece una sola vez.
     #[inline]
     pub fn mark(&mut self) -> Option<Mark> {
+        // La primera de un trozo se mira antes de leer nada de él.
+        if self.cur.as_ref().is_none_or(|c| self.k >= c.t.len()) && !self.step() {
+            return None;
+        }
         if self.k != self.at {
             return None;
         }
@@ -573,8 +720,13 @@ mod tests {
             std::iter::from_fn(|| r.obj(&mut memo).map(|_| r.mark())).flatten().collect::<Vec<_>>()
         };
         let fill = |b| Mark::Fill(b);
+        // Los subtrazados, solo si son muchos; y el que no se cierra, no.
+        let many = |n: usize, end: &str| marks(&format!("0 g 5 5 m 6 6 l {} {end}", "0 0 m 3 0 l 3 4 l h ".repeat(n)));
+        assert_eq!(many(12, "S"), [Mark::Sub([0., 0., 3., 4.], 12.); 12]);
+        assert_eq!(many(12, "f").len(), 12);
+        assert_eq!((many(5, "S"), many(5, "f")), (vec![], vec![fill([0., 0., 6., 6.])]));
         assert_eq!(marks("0 g 1 2 m 5 -3 l 4 9 l h f 1 g 0 0 2 -3 re f*"), [fill([1., -3., 5., 9.]), fill([0., -3., 2., 0.])]);
-        assert_eq!(marks("0 g BT 1 2 Td (a) Tj ET BT /F 1 Tf 1 0 0 1 5 6 Tm [(a)] TJ ET"), [Mark::Show([1., 0., 0., 1., 1., 2.], true), Mark::Show([1., 0., 0., 1., 5., 6.], false)]);
+        assert_eq!(marks("0 g BT 1 2 Td (a) Tj ET BT /F 1 Tf 1 0 0 1 5 6 Tm [(a) -90 (bc)] TJ ET"), [Mark::Show([1., 0., 0., 1., 1., 2.], true, [1., 0.]), Mark::Show([1., 0., 0., 1., 5., 6.], false, [3., 90.])]);
         // Con un recorte pendiente, un trazado empezado o más de un texto no se puede saltar nada.
         for t in ["W 0 0 1 1 re f", "1 1 l 0 0 m 1 1 l f", "0 0 1 1 re S", "0 0 1 1 re W n", "BT 1 2 Td (a) Tj (b) Tj ET", "1 2 Td (a) Tj ET", "0 0 1 1 re 2 w f"] {
             assert_eq!(marks(&format!("0 g {t}")), [], "{t}");

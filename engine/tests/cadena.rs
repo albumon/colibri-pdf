@@ -14,7 +14,7 @@ fn content() -> String {
     for i in 0..60_000 {
         let (x, y, w, h) = (r(400), r(400), r(30) + 1, r(30) + 1);
         t += &format!("{}.{} 0.{} .5 rg ", 0, r(9), r(9));
-        t += &match r(12) {
+        t += &match r(15) {
             0 => format!("q {x} {y} {w} {h} re W n 0 0 m 400 0 l 0 400 l f Q "),
             1 => format!("q {x} {y} {w} {h} re W {x} 0 m 400 {y} l 0 400 l f 0 0 400 400 re f Q "),
             2 => format!("q 1 0 .2 1 {x} {y} cm 0 0 {w} {h} re f* Q "),
@@ -26,6 +26,16 @@ fn content() -> String {
             8 => format!("{x} {y} m {w} {h} {x} {h} {w} {y} c h {x} {y} {w} {h} re B "),
             9 => format!("{x} {y} m {w} {y} {x} {h} v {w} w h f "),
             10 => format!("{x} {y} {w} -{h} re /P <</A[1 2]/B(x)>> DP f "),
+            // Trazados de muchas piezas, girados: cada franja se salta las que no le tocan.
+            k @ (11 | 12) => {
+                let mut p = format!("q .9 .3 -.3 .9 {x} {y} cm .{} w ", r(9));
+                for j in 0..40 {
+                    let (a, b) = (j % 8 * 5, j / 8 * w);
+                    p += &format!("{a} {b} m {} {b} l {} {} l {a} {} l h ", a + 4, a + 4, b + h, b + h);
+                }
+                p + if k == 11 { "S Q " } else { "f* Q " }
+            }
+            13 => format!("BT /F .4 Tf .9 .3 -.3 .9 {x} {y} Tm (renglon diminuto e inclinado) Tj ET "),
             _ => format!("{x} {y} m {} {y} l {x} {} l f ", x + w, y + h),
         };
     }
