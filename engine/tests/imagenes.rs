@@ -65,3 +65,19 @@ fn grande_igual_que_a_trozos() {
     let parts = draw(500, 400, "q 500 0 0 200 0 200 cm /I Do Q q 500 0 0 200 0 0 cm /J Do Q", "/XObject<</I 5 0 R/J 6 0 R>>", &[(&d(h / 2), a), (&d(h / 2), b)]);
     assert!(whole == parts);
 }
+
+/// Una imagen grande que se reduce según se lee sale igual que si se descomprime entera antes.
+#[test]
+fn al_vuelo_igual_que_entera() {
+    let (w, h) = (1501, 1203);
+    for (cs, n) in [("/DeviceRGB", 3), ("[/Indexed/DeviceRGB 1<20406080a0ff>]", 1)] {
+        // La paleta es de un byte por punto: hace falta más alto para llegar al mismo tamaño.
+        let h = h * 3 / n;
+        let top = if n == 1 { 2 } else { 256 };
+        let px: Vec<u8> = (0..w * h * n).map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8 / 2 + (i / w / n % 128) as u8).map(|v| (v as usize % top) as u8).collect();
+        let hex: Vec<u8> = px.iter().flat_map(|v| format!("{v:02x}").into_bytes()).collect();
+        let d = format!("/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace{cs}");
+        let go = |d: &str, s: &[u8]| draw(300, 240, "q 300 0 0 240 0 0 cm /I Do Q", "/XObject<</I 5 0 R>>", &[(d, s)]);
+        assert!(go(&d, &px) == go(&format!("{d}/Filter/ASCIIHexDecode"), &hex), "{cs}");
+    }
+}
