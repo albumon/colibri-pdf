@@ -1,11 +1,14 @@
 //! Perfiles ICC de entrada: de los componentes del espacio a sRGB, con la intención perceptual y
 //! compensación del punto negro.
+use std::sync::OnceLock;
 
 pub struct Icc {
     pub n: usize,
     /// Curvas de entrada: 256 muestras por componente.
     cur: Vec<Vec<f32>>,
     kind: Kind,
+    /// Colores de tinta ya calculados, para las fotos.
+    inks: OnceLock<Inks>,
 }
 enum Kind {
     /// La curva ya da el gris de la pantalla.
@@ -107,14 +110,14 @@ fn lab(l: f64, a: f64, b: f64) -> [f64; 3] {
     [f(m + a / 500.) * D50[0], f(m), f(m - b / 200.) * D50[2]]
 }
 
-/// `gamma` a 8 bits, de una tabla: elevar a una potencia por punto se nota en las fotos grandes.
-fn screen(v: f32) -> u8 {
-    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let t = T.get_or_init(|| (0..1026).map(|i| gamma((i as f32 / 1024.).powi(2)) * 255. + 0.5).collect());
+/// `gamma` de 0 a 255, de una tabla: elevar a una potencia por punto se nota en las fotos grandes.
+fn screen(v: f32) -> f32 {
+    static T: OnceLock<Vec<f32>> = OnceLock::new();
+    let t = T.get_or_init(|| (0..1026).map(|i| gamma((i as f32 / 1024.).powi(2)) * 255.).collect());
     // Por la raíz, las muestras quedan juntas donde la curva es más empinada.
     let p = v.clamp(0., 1.).sqrt() * 1024.;
     let i = p as usize;
-    (t[i] + (t[i + 1] - t[i]) * (p - i as f32)) as u8
+    t[i] + (t[i + 1] - t[i]) * (p - i as f32)
 }
 
 impl Table {
@@ -147,7 +150,51 @@ impl Table {
     }
 }
 
+/// Puntos por lado de `Inks`.
+const SIDE: usize = 17;
+/// Rejilla regular de colores sRGB por cantidades de tinta de 8 bits.
+pub struct Inks(Vec<[f32; 4]>);
+impl Inks {
+    /// Interpola en el símplex que contiene el color: bastan cinco nodos de los dieciséis.
+    pub fn rgb(&self, p: [u8; 4]) -> [u8; 3] {
+        const STEP: [usize; 4] = [SIDE * SIDE * SIDE, SIDE * SIDE, SIDE, 1];
+        let mut at = 0;
+        // Por tinta, lo que pasa del nodo (de 0 a 255) y cuál es, en un entero para ordenar sin saltos.
+        let mut f: [u32; 4] = std::array::from_fn(|i| {
+            let v = p[i] as u32 * (SIDE as u32 - 1);
+            let k = (v / 255).min(SIDE as u32 - 2);
+            at += k as usize * STEP[i];
+            (v - k * 255) << 2 | i as u32
+        });
+        for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            (f[a], f[b]) = (f[a].max(f[b]), f[a].min(f[b]));
+        }
+        let w = f.map(|f| (f >> 2) as f32 / 255.);
+        let mut o = self.0[at].map(|v| v * (1. - w[0]));
+        for i in 0..4 {
+            at += STEP[(f[i] & 3) as usize];
+            let w = w[i] - if i < 3 { w[i + 1] } else { 0. };
+            let n = &self.0[at];
+            (0..4).for_each(|k| o[k] += n[k] * w);
+        }
+        [0, 1, 2].map(|k| (o[k] + 0.5) as u8)
+    }
+}
+
+/// El CMYK sin perfil: se toma por el de imprenta corriente (CGATS TR 001, el SWOP de toda la vida).
+pub fn device() -> &'static Icc {
+    static D: OnceLock<Icc> = OnceLock::new();
+    D.get_or_init(|| Icc::load(include_bytes!("../data/cmyk.icc"), 4).expect("perfil incrustado"))
+}
+
 impl Icc {
+    pub fn inks(&self) -> &Inks {
+        self.inks.get_or_init(|| {
+            let v = |i: usize| (i % SIDE) as f64 / (SIDE - 1) as f64;
+            let node = |i: usize| self.color(&[v(i / SIDE.pow(3)), v(i / SIDE.pow(2)), v(i / SIDE), v(i)]);
+            Inks((0..SIDE.pow(4)).map(node).map(|c| [c[0], c[1], c[2], 0.]).collect())
+        })
+    }
     /// Lee el perfil; `n` son los componentes que declara el espacio.
     pub fn load(b: &[u8], n: usize) -> Option<Icc> {
         let space = match b.get(16..20)? {
@@ -178,7 +225,7 @@ impl Icc {
             let c = curve(b"kTRC")?;
             // Con PCS Lab la curva da la claridad; con XYZ, la luz.
             let g = |v: f64| gamma(if in_lab { lab(v * 100., 0., 0.)[1] } else { v } as f32);
-            return Some(Icc { n, cur: vec![(0..256).map(|i| g(c.get(i as f64 / 255.))).collect()], kind: Kind::Gray });
+            return Some(Icc { n, cur: vec![(0..256).map(|i| g(c.get(i as f64 / 255.))).collect()], kind: Kind::Gray, inks: OnceLock::new() });
         }
         if n != 3 || in_lab {
             return None;
@@ -190,7 +237,7 @@ impl Icc {
             (0..3).for_each(|i| m[i * 3 + j] = c[i] as f32);
         }
         let cur = vec![steps(&curve(b"rTRC")?), steps(&curve(b"gTRC")?), steps(&curve(b"bTRC")?)];
-        Some(Icc { n, cur, kind: Kind::Matrix(m) })
+        Some(Icc { n, cur, kind: Kind::Matrix(m), inks: OnceLock::new() })
     }
 
     fn table(t: &[u8], n: usize, in_lab: bool, v4: bool) -> Option<Icc> {
@@ -264,10 +311,14 @@ impl Icc {
         } else {
             t.node.chunks_exact(3).map(|v| t.xyz([v[0], v[1], v[2]])[1]).fold(1., f64::min).clamp(0., 0.2)
         };
-        Some(Icc { n, cur, kind: Kind::Table(t) })
+        Some(Icc { n, cur, kind: Kind::Table(t), inks: OnceLock::new() })
     }
 
     pub fn rgb(&self, c: &[f64]) -> [u8; 3] {
+        self.color(c).map(|v| (v + 0.5) as u8)
+    }
+    /// sRGB de 0 a 255.
+    fn color(&self, c: &[f64]) -> [f32; 3] {
         let v: [f32; 4] = std::array::from_fn(|i| {
             let Some(t) = self.cur.get(i) else { return 0. };
             let p = c.get(i).map_or(0., |v| v.clamp(0., 1.)) as f32 * 255.;
@@ -275,7 +326,7 @@ impl Icc {
             t[k] + (t[k + 1] - t[k]) * (p - k as f32)
         });
         match &self.kind {
-            Kind::Gray => [(v[0].clamp(0., 1.) * 255. + 0.5) as u8; 3],
+            Kind::Gray => [v[0].clamp(0., 1.) * 255.; 3],
             Kind::Matrix(m) => std::array::from_fn(|i| screen(m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2])),
             Kind::Table(t) => {
                 let k = t.xyz(t.mix(v));

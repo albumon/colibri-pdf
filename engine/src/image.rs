@@ -1,5 +1,5 @@
 //! Imágenes: decodificación, conversión de color y reducción a la escala visible.
-use crate::color::{cmyk, Cs};
+use crate::color::Cs;
 use crate::doc::Doc;
 use crate::obj::*;
 use crate::{ccitt, jbig2, jpeg, jpx};
@@ -467,8 +467,11 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
     let identity = dec.as_ref().is_none_or(|d| d[..nc * 2] == defd[..nc * 2]);
     let dec = dec.unwrap_or(defd);
     let inverted = !identity && nc != 0 && dec[..nc * 2].chunks_exact(2).all(|c| c == [1., 0.]);
-    let simple = cs.n() == nc && matches!(**cs, Cs::Gray | Cs::Rgb | Cs::Cmyk) && (identity || inverted);
+    let simple = cs.n() == nc && matches!(**cs, Cs::Gray | Cs::Rgb) && (identity || inverted);
+    // Con pocos puntos no compensa preparar la tabla.
+    let inks = if nc == 4 && (identity || inverted) && s.w * s.h > 1 << 16 { cs.inks() } else { None };
     let mul = if s.bpc < 8 { 255 / ((1u32 << s.bpc) - 1) as u8 } else { 1 };
+    let full = |v: u8| if inverted { 255 - v * mul } else { v * mul };
     let map = |v: u8, i: usize| dec[i * 2] + v as f64 / max * (dec[i * 2 + 1] - dec[i * 2]);
     // Un componente: tabla de 256 colores.
     let lut: Option<Vec<[u8; 3]>> = (nc == 1).then(|| (0..256).map(|v| cs.rgb(&[map(v as u8, 0)])).collect());
@@ -476,7 +479,7 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
         return Img { w: ow, h: oh, px: convert1(s, r, rb, l), stencil: false };
     }
     // Caché directa de colores ya convertidos (clave + 1 en la mitad alta).
-    let mut memo = vec![0u64; if lut.is_some() || simple && nc != 4 || nc > 4 { 0 } else { 1 << 14 }];
+    let mut memo = vec![0u64; if lut.is_some() || simple || inks.is_some() || nc > 4 { 0 } else { 1 << 14 }];
     let mut line = vec![0u8; s.w * n];
     let mut px = vec![0u32; ow * oh];
     let mut acc = vec![[0u32; 4]; ow];
@@ -521,14 +524,9 @@ fn convert(s: &Src, r: usize, cs: &Rc<Cs>, dec: Option<Vec<f64>>, key: Option<Ve
                 let c = if let Some(l) = &lut {
                     l[p[0] as usize]
                 } else if simple {
-                    let f = |v: u8| if inverted { 255 - v * mul } else { v * mul };
-                    if nc == 3 {
-                        [f(p[0]), f(p[1]), f(p[2])]
-                    } else {
-                        let k = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                        let g = |i: usize| f(p[i]) as f32 / 255.;
-                        recall(&mut memo, k, || cmyk(g(0), g(1), g(2), g(3)))
-                    }
+                    [full(p[0]), full(p[1]), full(p[2])]
+                } else if let Some(t) = inks {
+                    t.rgb([full(p[0]), full(p[1]), full(p[2]), full(p[3])])
                 } else {
                     let k = p[..nc].iter().fold(0u32, |a, v| a << 8 | *v as u32);
                     if nc <= 4 {
