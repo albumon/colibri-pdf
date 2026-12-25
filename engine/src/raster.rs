@@ -152,6 +152,12 @@ const SX: usize = 128;
 
 const TOL: f64 = 0.1;
 
+/// Redondeo hacia arriba de algo que no es negativo, sin llamar a ninguna función.
+#[inline(always)]
+fn up(v: f64) -> i32 {
+    let t = v as i32;
+    t + ((t as f64) < v) as i32
+}
 impl Raster {
     pub fn new() -> Self {
         Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., unseen: Unseen::NONE, far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
@@ -207,7 +213,7 @@ impl Raster {
         }
         self.any = true;
         let ys = y0 as i32;
-        let ye = (y1.ceil() as i32).min(self.r.h() as i32);
+        let ye = up(y1).min(self.r.h() as i32);
         self.ymin = self.ymin.min(ys);
         self.ymax = self.ymax.max(ye);
         if self.dense {
@@ -230,7 +236,7 @@ impl Raster {
             }
             let (a, b) = (a.max(0.), b.clamp(0., w));
             let ai = a as usize;
-            let bi = b.ceil() as usize;
+            let bi = up(b) as usize;
             if bi <= ai + 1 {
                 let xm = (0.5 * (a + b) - ai as f64) as f32;
                 self.add(row, ai, d - d * xm);
