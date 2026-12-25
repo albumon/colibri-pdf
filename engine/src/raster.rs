@@ -126,8 +126,14 @@ pub trait Sink {
 }
 
 pub struct Raster {
+    /// Lienzo: lo que suma cada píxel a la cobertura de su fila, y qué píxeles suman algo. En los
+    /// demás, `acc` no vale nada.
     acc: Vec<f32>,
     bits: Vec<u64>,
+    /// Primera columna y primera fila del lienzo, y su ancho en píxeles y en palabras de `bits`.
+    left: usize,
+    top: usize,
+    st: usize,
     wpr: usize,
     r: IRect,
     ymin: i32,
@@ -142,6 +148,10 @@ pub struct Raster {
     /// Aristas apartadas para `dense`, cuando la hay.
     far: Vec<Edge>,
     dense: bool,
+    /// Aristas a la espera de saber cuánto ocupan. Si son pocas, el lienzo se ajusta a ellas.
+    wait: Vec<Side>,
+    waiting: bool,
+    spans: Vec<(i32, i32, u8)>,
     /// Memoria que se reutiliza de un trazo a otro: hay planos con millones de ellos.
     line_pts: Vec<(f64, f64)>,
     poly_pts: Vec<(f64, f64)>,
@@ -158,6 +168,24 @@ struct Edge {
     y1: f32,
     dir: i16,
 }
+/// Arista recortada a la altura del lienzo, sin perder decimales.
+#[derive(Clone, Copy)]
+struct Side {
+    x: f64,
+    dx: f64,
+    y0: f64,
+    y1: f64,
+    dir: f32,
+}
+impl Side {
+    /// Filas que toca.
+    fn rows(&self) -> (usize, usize) {
+        (self.y0 as usize, up(self.y1) as usize)
+    }
+}
+/// Las que esperan como mucho, y píxeles del recorte a partir de los que compensa.
+const WAIT: usize = 512;
+const ROOMY: usize = 1 << 14;
 /// Cruces por píxel, de media, a partir de los cuales un relleno se muestrea.
 const DENSE: f64 = 8.;
 /// Muestras por píxel del relleno denso: líneas y puntos por línea. Los puntos salen casi gratis: solo
@@ -175,31 +203,53 @@ fn up(v: f64) -> i32 {
 }
 impl Raster {
     pub fn new() -> Self {
-        Raster { acc: vec![], bits: vec![], wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., unseen: Unseen::NONE, far: vec![], dense: false, line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
+        Raster { acc: vec![], bits: vec![], left: 0, top: 0, st: 0, wpr: 0, r: IRect::new(0, 0, 0, 0), ymin: 0, ymax: 0, any: false, edges: 0, pixel: 1., unseen: Unseen::NONE, far: vec![], dense: false, wait: vec![], waiting: false, spans: vec![], line_pts: vec![], poly_pts: vec![], unit: vec![], unit_tol: f64::NAN }
     }
-    /// Prepara el lienzo de acumulación. Los búferes quedan siempre a cero tras `sweep`.
+    /// Prepara el lienzo de acumulación. `bits` queda siempre a cero tras `sweep`.
     pub fn begin(&mut self, r: IRect) {
         self.r = r;
-        let st = r.w() + 2;
-        self.wpr = st.div_ceil(64);
-        if self.acc.len() < st * r.h() {
-            self.acc.resize(st * r.h(), 0.);
-        }
-        if self.bits.len() < self.wpr * r.h() {
-            self.bits.resize(self.wpr * r.h(), 0);
-        }
         self.ymin = i32::MAX;
         self.ymax = i32::MIN;
         self.any = false;
         self.edges = 0;
         self.dense = false;
         self.far.clear();
+        self.wait.clear();
+        self.waiting = r.w() * r.h() > ROOMY;
+        if !self.waiting {
+            self.canvas(0, r.w(), 0, r.h());
+        }
+    }
+    /// Prepara el lienzo para esas columnas y filas.
+    fn canvas(&mut self, x0: usize, x1: usize, y0: usize, y1: usize) {
+        (self.left, self.top, self.st) = (x0, y0, x1 - x0 + 2);
+        self.wpr = self.st.div_ceil(64);
+        // La memoria nueva a cero no se reparte hasta que se escribe en ella.
+        let (a, b) = (self.st * (y1 - y0), self.wpr * (y1 - y0));
+        if self.acc.len() < a {
+            self.acc = vec![0.; a.max(self.acc.len() * 2)];
+        }
+        if self.bits.len() < b {
+            self.bits = vec![0; b.max(self.bits.len() * 2)];
+        }
+    }
+    /// Demasiadas aristas para esperar: lienzo entero.
+    #[cold]
+    fn spill(&mut self) {
+        self.waiting = false;
+        self.canvas(0, self.r.w(), 0, self.r.h());
+        let mut wait = std::mem::take(&mut self.wait);
+        wait.drain(..).for_each(|e| self.rows(e));
+        self.wait = wait;
     }
     #[inline(always)]
     fn add(&mut self, row: usize, x: usize, v: f32) {
-        let st = self.r.w() + 2;
-        self.acc[row * st + x] += v;
-        self.bits[row * self.wpr + (x >> 6)] |= 1 << (x & 63);
+        let x = x - self.left;
+        let (a, b) = (&mut self.acc[row * self.st + x], &mut self.bits[row * self.wpr + (x >> 6)]);
+        let k = 1 << (x & 63);
+        // Sin leer lo que aún no vale: tocar memoria nueva dos veces cuesta el doble.
+        *a = if *b & k == 0 { v } else { *a + v };
+        *b |= k;
     }
     pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
         let (ox, oy) = (self.r.x0 as f64, self.r.y0 as f64);
@@ -214,7 +264,6 @@ impl Raster {
             dir = -1.;
         }
         let h = self.r.h() as f64;
-        let w = self.r.w() as f64;
         if y1 <= 0. || y0 >= h {
             return;
         }
@@ -236,8 +285,21 @@ impl Raster {
             return;
         }
         self.edges += 1;
-        let mut x = x0;
-        for y in ys..ye {
+        let e = Side { x: x0, dx: dxdy, y0, y1, dir };
+        if self.waiting {
+            if self.wait.len() < WAIT {
+                self.wait.push(e);
+                return;
+            }
+            self.spill();
+        }
+        self.rows(e);
+    }
+    /// Suma una arista al lienzo fila a fila.
+    #[inline]
+    fn rows(&mut self, Side { mut x, dx: dxdy, y0, y1, dir }: Side) {
+        let w = self.r.w() as f64;
+        for y in y0 as i32..up(y1) {
             let ya = y0.max(y as f64);
             let yb = y1.min((y + 1) as f64);
             let dy = yb - ya;
@@ -245,7 +307,7 @@ impl Raster {
             let d = dir * dy as f32;
             let (a, b) = if x < xn { (x, xn) } else { (xn, x) };
             x = xn;
-            let row = y as usize;
+            let row = y as usize - self.top;
             if a >= w {
                 continue; // a la derecha del recorte no afecta
             }
@@ -443,7 +505,7 @@ impl Raster {
         }
     }
 
-    /// Vuelca la cobertura acumulada en `sink` y deja los búferes a cero.
+    /// Vuelca la cobertura acumulada en `sink` y deja el lienzo vacío.
     pub fn sweep(&mut self, evenodd: bool, sink: &mut impl Sink) {
         if !self.any {
             return;
@@ -451,8 +513,77 @@ impl Raster {
         if self.dense {
             return self.sweep_dense(evenodd, sink);
         }
+        self.any = false;
+        if self.waiting {
+            let mut wait = std::mem::take(&mut self.wait);
+            self.sweep_few(evenodd, &wait, sink);
+            wait.clear();
+            self.wait = wait;
+        } else {
+            self.sweep_all(evenodd, sink);
+        }
+    }
+    fn sweep_all(&mut self, evenodd: bool, sink: &mut impl Sink) {
+        let x = self.r.x0;
+        for y in self.ymin..self.ymax {
+            let yy = self.r.y0 + y;
+            let (lo, hi) = self.sweep_row(evenodd, y as usize - self.top, |a, b, c| sink.span(yy, x + a, x + b, c));
+            if hi > lo {
+                sink.row(yy, x + lo, x + hi);
+            }
+        }
+    }
+    /// Pocas aristas: basta un lienzo que las abarque.
+    fn sweep_few(&mut self, evenodd: bool, wait: &[Side], sink: &mut impl Sink) {
         let w = self.r.w();
-        let st = w + 2;
+        let (y0, y1) = (self.ymin as usize, self.ymax as usize);
+        let (mut lo, mut hi) = (f64::MAX, 0f64);
+        for e in wait {
+            let x = e.x + e.dx * (e.y1 - e.y0);
+            lo = lo.min(e.x).min(x);
+            hi = hi.max(e.x).max(x);
+        }
+        // Con holgura: sumando fila a fila se redondea de otra manera, y muy lejos, demasiado distinta.
+        let far = lo < -1e6 || hi > 1e6;
+        let (lo, hi) = if far { (0, w) } else { (((lo - 1.).max(0.) as usize).min(w), ((hi + 2.) as usize).min(w)) };
+        if wait.len() > 8 || y1 - y0 < 8 || wait.iter().any(|e| e.dx != 0.) {
+            self.canvas(lo, hi, y0, y1);
+            wait.iter().for_each(|e| self.rows(*e));
+            return self.sweep_all(evenodd, sink);
+        }
+        // Rectángulos: entre los extremos de las aristas, todas las filas son iguales.
+        let mut cuts = [0; 32];
+        for (c, e) in cuts.chunks_exact_mut(4).zip(wait) {
+            let (a, b) = e.rows();
+            c.copy_from_slice(&[a, a + 1, b - 1, b]);
+        }
+        let cuts = &mut cuts[..wait.len() * 4];
+        cuts.sort_unstable();
+        let mut spans = std::mem::take(&mut self.spans);
+        let x = self.r.x0;
+        for c in cuts.windows(2).filter(|c| c[0] < c[1]) {
+            self.canvas(lo, hi, c[0], c[0] + 1);
+            let y = c[0] as f64;
+            for e in wait.iter().filter(|e| (e.rows().0..e.rows().1).contains(&c[0])) {
+                self.rows(Side { y0: e.y0.max(y), y1: e.y1.min(y + 1.), ..*e });
+            }
+            spans.clear();
+            let (a, b) = self.sweep_row(evenodd, 0, |a, b, c| spans.push((x + a, x + b, c)));
+            if b <= a {
+                continue;
+            }
+            for y in c[0]..c[1] {
+                let yy = self.r.y0 + y as i32;
+                spans.iter().for_each(|s| sink.span(yy, s.0, s.1, s.2));
+                sink.row(yy, x + a, x + b);
+            }
+        }
+        self.spans = spans;
+    }
+    /// Da los tramos de una fila del lienzo, la vacía y devuelve dónde empieza y acaba lo pintado.
+    #[inline(always)]
+    fn sweep_row(&mut self, evenodd: bool, row: usize, mut span: impl FnMut(i32, i32, u8)) -> (i32, i32) {
+        let w = self.r.w();
         let eps = (self.edges as f32 * 2e-8).min(0.03);
         let conv = |v: f32| -> u8 {
             let v = v.abs();
@@ -467,41 +598,34 @@ impl Raster {
             };
             (v * 255. + 0.5) as u8
         };
-        for y in self.ymin..self.ymax {
-            let row = y as usize;
-            let acc = &mut self.acc[row * st..(row + 1) * st];
-            let bits = &mut self.bits[row * self.wpr..(row + 1) * self.wpr];
-            let (mut v, mut x, mut a) = (0f32, 0usize, 0u8);
-            let (mut lo, mut hi) = (i32::MAX, 0);
-            let yy = self.r.y0 + y;
-            for (wi, wd) in bits.iter_mut().enumerate() {
-                let mut b = *wd;
-                *wd = 0;
-                while b != 0 {
-                    let i = wi * 64 + b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    let i2 = i.min(w);
-                    if i2 > x && a > 0 {
-                        lo = lo.min(x as i32);
-                        hi = i2 as i32;
-                        sink.span(yy, self.r.x0 + x as i32, self.r.x0 + i2 as i32, a);
-                    }
-                    v += acc[i];
-                    acc[i] = 0.;
-                    x = i;
-                    a = conv(v);
+        let acc = &self.acc[row * self.st..(row + 1) * self.st];
+        let bits = &mut self.bits[row * self.wpr..(row + 1) * self.wpr];
+        let (mut v, mut x, mut a) = (0f32, 0usize, 0u8);
+        let (mut lo, mut hi) = (i32::MAX, 0);
+        for (wi, wd) in bits.iter_mut().enumerate() {
+            let mut b = *wd;
+            *wd = 0;
+            while b != 0 {
+                let k = wi * 64 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                let i = self.left + k;
+                let i2 = i.min(w);
+                if i2 > x && a > 0 {
+                    lo = lo.min(x as i32);
+                    hi = i2 as i32;
+                    span(x as i32, i2 as i32, a);
                 }
-            }
-            if a > 0 && x < w {
-                lo = lo.min(x as i32);
-                hi = w as i32;
-                sink.span(yy, self.r.x0 + x as i32, self.r.x1, a);
-            }
-            if hi > lo {
-                sink.row(yy, self.r.x0 + lo, self.r.x0 + hi);
+                v += acc[k];
+                x = i;
+                a = conv(v);
             }
         }
-        self.any = false;
+        if a > 0 && x < w {
+            lo = lo.min(x as i32);
+            hi = w as i32;
+            span(x as i32, w as i32, a);
+        }
+        (lo, hi)
     }
 }
 
@@ -1191,6 +1315,54 @@ mod tests {
             rs.sweep(false, &mut r);
             let want: Vec<bool> = (0..100).map(|x| (x + 10) / 20 % 2 == 0).collect();
             assert!(r.1.iter().map(|a| *a > 127).eq(want), "grosor {w}: {:?}", r.1);
+        }
+    }
+    /// Ajustar el lienzo a las aristas da lo mismo, bit a bit, que usarlo entero.
+    #[test]
+    fn lienzo_ajustado() {
+        struct All(Vec<(i32, i32, i32, u8)>);
+        impl Sink for All {
+            fn span(&mut self, y: i32, x0: i32, x1: i32, a: u8) {
+                self.0.push((y, x0, x1, a));
+            }
+            fn row(&mut self, y: i32, x0: i32, x1: i32) {
+                self.0.push((y, x0, x1, 0));
+            }
+        }
+        let mut s = 7u32;
+        let mut next = |n: u32| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s % n
+        };
+        let (mut a, mut b) = (Raster::new(), Raster::new());
+        for i in 0..3000 {
+            let r = IRect::new(-20, 5, 280, 155);
+            let mut p = vec![];
+            for _ in 0..1 + next(3) {
+                // Rectángulos o polígonos, a veces en parte fuera, con decimales o sin ellos.
+                let k = [1., 8., 1000.][next(3) as usize];
+                let mut c = |n: u32| next(n * k as u32) as f64 / k - 60.;
+                if i % 3 == 0 {
+                    p.push(Seg::R(c(400), c(300), c(200), c(200)));
+                } else {
+                    p.push(Seg::M(c(400), c(300)));
+                    p.extend((0..5).map(|j| Seg::L(c(400) * if i == 100 + j { 1e9 } else { 1. }, c(300))));
+                    p.push(Seg::Z);
+                }
+            }
+            let (mut u, mut v) = (All(vec![]), All(vec![]));
+            a.begin(r);
+            a.path(&p, &Mat::ID);
+            assert!(a.waiting);
+            a.sweep(i % 2 == 0, &mut u);
+            b.begin(r);
+            b.path(&p, &Mat::ID);
+            b.spill();
+            b.sweep(i % 2 == 0, &mut v);
+            assert!(!u.0.is_empty() || v.0.is_empty());
+            assert_eq!(u.0, v.0, "{i}");
         }
     }
 }
