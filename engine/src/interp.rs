@@ -1260,8 +1260,11 @@ impl<'a> Render<'a> {
             // El BBox puede exceder el paso: pintar también los vecinos.
             let (a0, a1) = ((bb[0] / xs).floor() as i64, (bb[2] / xs).ceil() as i64 - 1);
             let (b0, b1) = ((bb[1] / ys).floor() as i64, (bb[3] / ys).ceil() as i64 - 1);
-            for j in -b1.min(b0 + 4)..=-b0 {
-                for i in -a1.min(a0 + 4)..=-a0 {
+            // El dibujo puede estar en cualquier parte de una celda de muchos pasos: se miran todos,
+            // salvo que sean una barbaridad.
+            let far = if (a1 - a0 + 1).saturating_mul(b1 - b0 + 1) <= 1024 { 1024 } else { 16 };
+            for j in -b1.min(b0 + far)..=-b0 {
+                for i in -a1.min(a0 + far)..=-a0 {
                     me.gs = old.clone();
                     setup(&mut me.gs);
                     me.gs.clip = cell;
