@@ -733,15 +733,19 @@ impl Doc {
     }
     /// Como `data`, pero por trozos y sin tenerlo todo en memoria cuando se puede. `out` devuelve
     /// false para parar.
-    pub fn data_chunks(&self, s: &Stream, out: &mut dyn FnMut(&[u8]) -> bool) {
+    pub fn data_chunks(&self, s: &Stream, out: &mut dyn FnMut(Vec<u8>) -> bool) {
         let plain = match &self.filters(s)[..] {
             [(k, p)] => matches!(&k[..], "FlateDecode" | "Fl") && p.get("Predictor").and_then(|o| o.int()).unwrap_or(1) < 2,
             _ => false,
         };
         let Some((off, len)) = self.span(s).filter(|_| plain) else {
-            out(&self.data(s));
+            out(self.data(s));
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(n) = filter::gang::team(len) {
+            return filter::gang::inflate(len, n, &mut |p, b| self.read_at(off + p, b), out);
+        }
         let mut pos = 0;
         filter::inflate_chunks(
             &mut |b| {
@@ -752,7 +756,7 @@ impl Doc {
                 pos += k as u64;
                 pos < len
             },
-            out,
+            &mut |b| out(b.to_vec()),
         );
     }
     pub fn data(&self, s: &Stream) -> Vec<u8> {

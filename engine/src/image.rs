@@ -222,6 +222,10 @@ fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Rc<Cs>>, r: usiz
         pos < len
     };
     let mut go = |out: &mut dyn FnMut(&[u8]) -> bool| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(n) = crate::filter::gang::team(len).filter(|_| flate) {
+            return crate::filter::gang::inflate(len, n, &mut |p, b| doc.read_at(off + p, b), &mut |b| out(&b));
+        }
         if flate {
             crate::filter::inflate_chunks(&mut next, out);
         } else {
