@@ -60,25 +60,31 @@ fn content() -> String {
     }
     t
 }
-#[test]
-fn franjas_iguales() {
-    let c = content();
-    assert!(c.len() > 2 << 20);
+/// Página de lado `side` con una letra `F` y una imagen `I`.
+fn pdf(side: u32, c: &str) -> Vec<u8> {
     let mut b = b"%PDF-1.7\n".to_vec();
     let mut at = vec![];
     for o in [
         "<</Type/Catalog/Pages 2 0 R>>".to_string(),
         "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
-        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Contents 4 0 R/Resources<</Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>>>".into(),
+        format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {side} {side}]/Contents 4 0 R/Resources<</XObject<</I 5 0 R>>/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>>>"),
         format!("<</Length {}>>stream\n{c}\nendstream", c.len()),
+        format!("<</Subtype/Image/Width 80/Height 60/BitsPerComponent 8/ColorSpace/DeviceGray/Length 4800>>stream\n{}\nendstream", (0..4800).map(|i| (32 + i * 7 % 90) as u8 as char).collect::<String>()),
     ] {
         at.push(b.len());
         b.extend(format!("{} 0 obj\n{o}\nendobj\n", at.len()).bytes());
     }
     let x = b.len();
-    b.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    b.extend(b"xref\n0 6\n0000000000 65535 f \n");
     at.iter().for_each(|a| b.extend(format!("{a:010} 00000 n \n").bytes()));
-    b.extend(format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{x}\n%%EOF").bytes());
+    b.extend(format!("trailer<</Size 6/Root 1 0 R>>\nstartxref\n{x}\n%%EOF").bytes());
+    b
+}
+#[test]
+fn franjas_iguales() {
+    let c = content();
+    assert!(c.len() > 2 << 20);
+    let b = pdf(400, &c);
     let open = || Doc::open(Box::new(b.clone()), b"").ok();
     let d = open().unwrap();
     let draw = |n| colibri::par::page(&open, &d, &Caches::default(), 0, 1., IRect::new(0, 0, 400, 400), false, n).unwrap();
@@ -87,4 +93,23 @@ fn franjas_iguales() {
         let n = whole.iter().zip(&draw(n)).filter(|(a, b)| a != b).count();
         assert_eq!(n, 0);
     }
+}
+/// Al ampliar una página ligera se reparte entre hilos que siguen vivos en la siguiente.
+#[test]
+fn ampliada_igual() {
+    let c: String = (0..60).map(|i| format!("0.{} g BT /F {} Tf {} {} Td (Renglon {i}) Tj ET q {} 9 -9 40 {} {} cm /I Do Q ", i % 9, i + 5, i * 5, i * 7, i + 20, i * 6 + 20, 390 - i * 6)).collect();
+    let b = pdf(420, &c);
+    let open = || Doc::open(Box::new(b.clone()), b"").ok();
+    let d = open().unwrap();
+    std::thread::scope(|s| {
+        let mut crew = colibri::par::Crew::new(s, &open);
+        for side in [2100, 2500, 300] {
+            let r = IRect::new(0, 0, side, side);
+            let k = side as f64 / 420.;
+            let whole = colibri::interp::render(&d, &Caches::default(), 0, k, r, false).unwrap().px;
+            let parts = crew.page(&d, &mut Caches::default(), 0, k, r).unwrap();
+            assert!(side < 2000 || parts.len() > 1 || std::thread::available_parallelism().map_or(1, |n| n.get()) < 2);
+            assert!(parts.iter().flat_map(|l| &l.px).eq(&whole), "{side}");
+        }
+    });
 }
