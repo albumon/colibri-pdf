@@ -16,3 +16,24 @@ fn el_texto_diminuto_deja_su_tinta() {
         assert!((small / want - 1.).abs() < 0.12, "{turn}: {small} en vez de {want}");
     }
 }
+/// Con un recorte de borde torcido, dentro sale igual que sin él y fuera no queda nada.
+#[test]
+fn el_texto_diminuto_respeta_el_recorte() {
+    let res = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>";
+    let c: String = (0..4000).map(|i| format!("BT /F .4 Tf 1 0 0 1 {} {} Tm (HAMBURGUESA) Tj ET ", (i % 50) as f64 * 4., (i / 50) as f64 * 1.3)).collect();
+    let free = draw(200, 100, &c, res, &[]);
+    let cut = draw(200, 100, &format!("20 0 m 180 0 l 120 100 l 80 100 l h W n {c}"), res, &[]);
+    let mut seen = 0;
+    for (k, (a, b)) in free.iter().zip(&cut).enumerate() {
+        // Distancia a los dos lados inclinados.
+        let (x, y) = ((k % 200) as f64 + 0.5, 100. - (k / 200) as f64 - 0.5);
+        let d = (x - 20. - 0.6 * y).min(180. - 0.6 * y - x);
+        if d > 2. {
+            assert_eq!(a, b, "{x} {y}");
+            seen += (a[0] < 250) as usize;
+        } else if d < -2. {
+            assert_eq!(*b, [255; 3], "{x} {y}");
+        }
+    }
+    assert!(seen > 3000, "{seen}");
+}
