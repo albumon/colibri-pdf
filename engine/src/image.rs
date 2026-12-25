@@ -488,28 +488,40 @@ fn convert(s: &Src, r: usize, cs: &Arc<Cs>, dec: Option<Vec<f64>>, key: Option<V
     let memo = vec![0u64; if lut.is_some() || simple || inks.is_some() || nc > 4 { 0 } else { 1 << 14 }];
     let mut px = vec![0u32; ow * oh];
     let key = key.filter(|k| k.len() >= nc * 2);
-    // Ruta directa: RGB de 8 bits a escala 1:1.
     let rgb8 = simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
-    let direct = r == 1 && simple && n == 3 && nc == 3 && identity && key.is_none() && s.bpc == 8;
+    // Sin transparencia ni reducción, cada color va derecho a su sitio.
+    let direct = r == 1 && s.alpha.is_none() && key.is_none() && (rgb8 || inks.is_some());
     let tall = tall(oh);
-    crate::par::each(px.chunks_mut(ow * tall), s.w * s.h > HEAVY, |i, px| {
+    // Color a color y sin tabla, compensa repartirse antes.
+    let heavy = if memo.is_empty() { HEAVY } else { 1 << 14 };
+    crate::par::each(px.chunks_mut(ow * tall), s.w * s.h > heavy, |i, px| {
     let (mut memo, mut line, mut acc) = (memo.clone(), vec![0u8; s.w * n], vec![[0u32; 4]; ow]);
+    let mut by = (0, 0);
     for (y, px) in (i * tall..).zip(px.chunks_exact_mut(ow)) {
         acc.fill([0; 4]);
         let y1 = ((y + 1) * r).min(s.h);
         for sy in y * r..y1 {
             let row = s.data.get(sy * rb..).unwrap_or(&[]);
+            let whole = s.bpc == 8 && row.len() >= line.len();
             match s.bpc {
+                8 if whole => {}
                 8 => {
-                    let k = row.len().min(line.len());
-                    line[..k].copy_from_slice(&row[..k]);
-                    line[k..].fill(0);
+                    line[..row.len()].copy_from_slice(row);
+                    line[row.len()..].fill(0);
                 }
                 16 => line.iter_mut().enumerate().for_each(|(i, v)| *v = row.get(i * 2).copied().unwrap_or(0)),
                 b => {
                     let m = (1u8 << b) - 1;
                     line.iter_mut().enumerate().for_each(|(i, v)| *v = row.get(i * b / 8).copied().unwrap_or(0) >> (8 - b - i * b % 8) & m);
                 }
+            }
+            let line = if whole { &row[..line.len()] } else { &line[..] };
+            if let (true, Some(t)) = (direct, inks) {
+                for (o, p) in px.iter_mut().zip(line.chunks_exact(4)) {
+                    let c = t.rgb([full(p[0]), full(p[1]), full(p[2]), full(p[3])]);
+                    *o = pack(c[0] as u32, c[1] as u32, c[2] as u32, 255);
+                }
+                continue;
             }
             if direct {
                 for (o, p) in px.iter_mut().zip(line.chunks_exact(3)) {
@@ -563,11 +575,14 @@ fn convert(s: &Src, r: usize, cs: &Arc<Cs>, dec: Option<Vec<f64>>, key: Option<V
         if direct {
             continue;
         }
-        for x in 0..ow {
+        for (x, (o, t)) in px.iter_mut().zip(&acc).enumerate() {
             let cnt = ((((x + 1) * r).min(s.w) - x * r) * (y1 - y * r)) as u32;
-            let t = acc[x];
-            let f = |v: u32| (v + cnt / 2) / cnt;
-            px[x] = pack(f(t[0]), f(t[1]), f(t[2]), f(t[3]));
+            if cnt != by.0 {
+                by = (cnt, (1u64 << 48).div_ceil(cnt as u64));
+            }
+            // Dividir es caro: con sumas de hasta 255 por punto, multiplicar por el inverso da lo mismo.
+            let f = |v: u32| if cnt < 1 << 19 { ((v + cnt / 2) as u64 * by.1 >> 48) as u32 } else { (v + cnt / 2) / cnt };
+            *o = pack(f(t[0]), f(t[1]), f(t[2]), f(t[3]));
         }
     }
     });

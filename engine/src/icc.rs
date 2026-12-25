@@ -152,32 +152,41 @@ impl Table {
 
 /// Puntos por lado de `Inks`.
 const SIDE: usize = 17;
-/// Rejilla regular de colores sRGB por cantidades de tinta de 8 bits.
-pub struct Inks(Vec<[f32; 4]>);
+/// Por tinta y cantidad: el nodo de abajo (mitad alta) y, para ordenar de una vez, lo que pasa de él
+/// (de 0 a 255) con el salto hasta el siguiente nodo debajo.
+static NODES: [[u64; 256]; 4] = {
+    let mut t = [[0; 256]; 4];
+    let (mut i, mut step) = (0, SIDE * SIDE * SIDE);
+    while i < 4 {
+        let mut v = 0;
+        while v < 256 {
+            let k = if v == 255 { SIDE - 2 } else { v * (SIDE - 1) / 255 };
+            t[i][v] = ((k * step) as u64) << 32 | ((v * (SIDE - 1) - k * 255) << 16 | step) as u64;
+            v += 1;
+        }
+        (i, step) = (i + 1, step / SIDE);
+    }
+    t
+};
+/// Rejilla regular de colores sRGB por cantidades de tinta de 8 bits. Cada nodo lleva los tres canales
+/// en un entero, con 21 bits para cada uno: caben el color por 32 y los pesos, que suman 255.
+pub struct Inks(Vec<u64>);
 impl Inks {
     /// Interpola en el símplex que contiene el color: bastan cinco nodos de los dieciséis.
+    #[inline]
     pub fn rgb(&self, p: [u8; 4]) -> [u8; 3] {
-        const STEP: [usize; 4] = [SIDE * SIDE * SIDE, SIDE * SIDE, SIDE, 1];
-        let mut at = 0;
-        // Por tinta, lo que pasa del nodo (de 0 a 255) y cuál es, en un entero para ordenar sin saltos.
-        let mut f: [u32; 4] = std::array::from_fn(|i| {
-            let v = p[i] as u32 * (SIDE as u32 - 1);
-            let k = (v / 255).min(SIDE as u32 - 2);
-            at += k as usize * STEP[i];
-            (v - k * 255) << 2 | i as u32
-        });
+        let t: [u64; 4] = std::array::from_fn(|i| NODES[i][p[i] as usize]);
+        let mut at = (t[0] + t[1] + t[2] + t[3] >> 32) as usize;
+        let mut f = t.map(|t| t as u32);
         for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
             (f[a], f[b]) = (f[a].max(f[b]), f[a].min(f[b]));
         }
-        let w = f.map(|f| (f >> 2) as f32 / 255.);
-        let mut o = self.0[at].map(|v| v * (1. - w[0]));
+        let mut o = self.0[at] * (255 - (f[0] >> 16)) as u64;
         for i in 0..4 {
-            at += STEP[(f[i] & 3) as usize];
-            let w = w[i] - if i < 3 { w[i + 1] } else { 0. };
-            let n = &self.0[at];
-            (0..4).for_each(|k| o[k] += n[k] * w);
+            at += (f[i] & 0xffff) as usize;
+            o += self.0[at] * ((f[i] >> 16) - if i < 3 { f[i + 1] >> 16 } else { 0 }) as u64;
         }
-        [0, 1, 2].map(|k| (o[k] + 0.5) as u8)
+        [0, 21, 42].map(|k| (((o >> k & 0x1f_ffff) + 255 * 16) / (255 * 32)) as u8)
     }
 }
 
@@ -192,7 +201,16 @@ impl Icc {
         self.inks.get_or_init(|| {
             let v = |i: usize| (i % SIDE) as f64 / (SIDE - 1) as f64;
             let node = |i: usize| self.color(&[v(i / SIDE.pow(3)), v(i / SIDE.pow(2)), v(i / SIDE), v(i)]);
-            Inks((0..SIDE.pow(4)).map(node).map(|c| [c[0], c[1], c[2], 0.]).collect())
+            let part = |v: f32| (v.clamp(0., 255.) * 32. + 0.5) as u64;
+            let slab = SIDE.pow(3);
+            let mut t = vec![0; slab * SIDE];
+            crate::par::each(t.chunks_mut(slab), true, |i, t| {
+                for (j, t) in t.iter_mut().enumerate() {
+                    let c = node(i * slab + j);
+                    *t = part(c[0]) | part(c[1]) << 21 | part(c[2]) << 42;
+                }
+            });
+            Inks(t)
         })
     }
     /// Lee el perfil; `n` son los componentes que declara el espacio.
@@ -342,5 +360,27 @@ impl Icc {
             let r = self.rgb(&c[..self.n]);
             (0..3).all(|k| (r[k] as f64 - c[k.min(self.n - 1)] * 255.).abs() < 3.5)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// La tabla rápida clava los nodos y, entre ellos, de media no llega a apartarse un nivel del perfil.
+    #[test]
+    fn tintas_de_tabla() {
+        let (d, mut seed, mut sum) = (device(), 7u32, 0.);
+        let exact = |p: [u8; 4]| d.color(&p.map(|v| v as f64 / 255.));
+        let far = |p: [u8; 4]| d.inks().rgb(p).into_iter().zip(exact(p)).map(|(a, b)| (a as f32 - b).abs()).fold(0., f32::max);
+        for i in 0..16 {
+            // Con todo o nada de cada tinta se cae en un nodo.
+            let p = [0, 1, 2, 3].map(|k| (i >> k & 1) as u8 * 255);
+            assert!(far(p) < 0.6, "{p:?}");
+        }
+        for _ in 0..20_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            sum += far((seed ^ seed >> 15).to_be_bytes());
+        }
+        assert!(sum / 20_000. < 1., "{}", sum / 20_000.);
     }
 }
