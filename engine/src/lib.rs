@@ -22,6 +22,8 @@ pub mod pipe;
 pub mod ps;
 pub mod raster;
 pub mod shade;
+#[cfg(not(target_arch = "wasm32"))]
+mod sys;
 pub mod truetype;
 pub mod type1;
 pub mod annot;

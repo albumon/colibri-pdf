@@ -4,7 +4,7 @@ use crate::cmap::CMap;
 use crate::doc::{find, Doc};
 use crate::enc;
 use crate::obj::*;
-use crate::raster::{Mat, Path, Seg};
+use crate::raster::{Mat, Path};
 use crate::truetype::TrueType;
 use crate::type1::Type1;
 use std::cell::{Cell, RefCell};
@@ -45,6 +45,8 @@ pub struct Font {
     w2: HashMap<u32, (f64, f64, f64)>,
     names: Vec<String>,
     cidgid: Option<Vec<u8>>,
+    /// Juego de Adobe al que pertenecen los CID.
+    order: String,
     tt_enc: (bool, bool),
     pub bold: bool,
     pub italic: bool,
@@ -130,6 +132,7 @@ impl Font {
             w2: HashMap::default(),
             names: vec![String::new(); 256],
             cidgid: None,
+            order: String::new(),
             tt_enc: (false, flags & 4 != 0 && flags & 32 == 0),
             bold,
             italic,
@@ -178,6 +181,7 @@ impl Font {
             if let Obj::Stream(s) = doc.get(fd, "CIDToGIDMap") {
                 f.cidgid = Some(doc.data(&s));
             }
+            f.order = doc.get(fd, "CIDSystemInfo").dict().and_then(|i| doc.get(i, "Ordering").str().map(|s| s.iter().map(|c| *c as char).collect())).unwrap_or_default();
             f.dw = doc.get(fd, "DW").num().unwrap_or(1000.) / 1000.;
             if let Some(a) = doc.get(fd, "W").arr() {
                 let a: Vec<Obj> = a.iter().map(|o| doc.resolve(o)).collect();
@@ -423,7 +427,12 @@ impl Font {
                         }
                         m
                     });
-                    return r.get(&(self.gid_cid(c.cid) as u32)).and_then(|u| char::from_u32(*u)).map(|c| c.to_string());
+                    if let Some(u) = r.get(&(self.gid_cid(c.cid) as u32)) {
+                        return char::from_u32(*u).map(|c| c.to_string());
+                    }
+                }
+                if let Some(m) = crate::cmap::collection(&self.order) {
+                    return m.get(&c.cid).and_then(|u| char::from_u32(*u)).map(|c| c.to_string());
                 }
                 // Sin incrustar ni ToUnicode: los índices de Arial, Times y compañía
                 // siguen el orden de TrueType de Microsoft (glifo = ASCII − 29).
@@ -519,25 +528,11 @@ impl Font {
     }
     fn make(&self, c: &Char) -> Glyph {
         let empty = Glyph::Path(vec![]);
-        let xf = |p: Path, m: [f64; 6]| {
-            let m = Mat(m);
-            Glyph::Path(
-                p.into_iter()
-                    .map(|s| match s {
-                        Seg::M(x, y) => { let p = m.pt(x, y); Seg::M(p.0, p.1) }
-                        Seg::L(x, y) => { let p = m.pt(x, y); Seg::L(p.0, p.1) }
-                        Seg::C(a, b, c, d, e, f) => {
-                            let (p, q, r) = (m.pt(a, b), m.pt(c, d), m.pt(e, f));
-                            Seg::C(p.0, p.1, q.0, q.1, r.0, r.1)
-                        }
-                        // Los contornos de letra no llevan rectángulos.
-                        Seg::Z | Seg::R(..) => Seg::Z,
-                    })
-                    .collect(),
-            )
-        };
+        let xf = |p: Path, m: [f64; 6]| Glyph::Path(Mat(m).path(p));
         if self.fallback {
             let Prog::Cff(p) = &self.prog else { return empty };
+            // Encajar en el ancho declarado si la sustituta es más ancha.
+            let fit = |w: f64| if c.w > 0.05 && w > c.w * 1.005 && !self.vertical { c.w / w } else { 1. };
             let mut g = None;
             if !self.composite {
                 let n = &self.names[c.code as usize & 255];
@@ -548,17 +543,16 @@ impl Font {
                 g = u.and_then(|u| enc::uni_name(u as u32)).and_then(|n| p.names.get(n)).copied();
             }
             let Some(g) = g.filter(|g| *g > 0) else {
-                return match u {
-                    Some(u) if !u.is_whitespace() && !u.is_control() => Glyph::Host(u),
-                    _ => empty,
-                };
+                let Some(u) = u.filter(|u| !u.is_whitespace() && !u.is_control()) else { return empty };
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((p, w)) = crate::sys::glyph(u, crate::sys::Style { serif: self.serif, bold: self.bold, italic: self.italic }) {
+                    return xf(p, [fit(w), 0., 0., 1., 0., 0.]);
+                }
+                return Glyph::Host(u);
             };
             let (path, mut m, w) = p.glyph(g as usize);
-            // Encajar en el ancho declarado si la sustituta es más ancha.
-            if c.w > 0.05 && w > c.w * 1.005 && !self.vertical {
-                m[0] *= c.w / w;
-                m[2] *= c.w / w;
-            }
+            m[0] *= fit(w);
+            m[2] *= fit(w);
             return xf(path, m);
         }
         match &self.prog {

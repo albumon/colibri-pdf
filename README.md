@@ -133,8 +133,8 @@ Fidelidad frente a PDFium en 1103 archivos (diferencia media por canal, de 0 a 2
 - Editar, firmar, rellenar formularios o ejecutar JavaScript de los PDF.
 - Reconocer texto en documentos escaneados.
 - JPEG 2000 funciona, pero en el navegador tarda entre dos y tres veces más que PDFium nativo.
-- Faltan las tablas de codificación asiáticas antiguas que no son Unicode cuando el PDF no incrusta la tipografía, y el filtro Brotli de PDF 2.0.
-- La herramienta de terminal no dibuja letras chinas, japonesas o cirílicas que el PDF no incruste. En el navegador sí se ven.
+- Falta el filtro Brotli de PDF 2.0.
+- Las letras chinas, japonesas, coreanas o cirílicas que el PDF no incruste salen con una tipografía del sistema: en el navegador las dibuja él, y la herramienta de terminal las busca en las carpetas de fuentes de macOS, Windows o Linux. Si no hay ninguna que sirva, quedan en blanco.
 
 ## Licencia
 
@@ -144,4 +144,5 @@ El código de Colibrí tiene licencia MIT (`LICENSE`).
 
 - Tipografías de sustitución de Foxit, tomadas de PDFium: BSD de 3 cláusulas (`engine/data/LICENSE_FOXIT`).
 - Aproximación polinómica de CMYK a RGB de pdf.js: Apache 2.0, Mozilla Foundation (`engine/data/LICENSE_PDFJS`).
+- CMaps predefinidos chinos, japoneses y coreanos de Adobe: BSD de 3 cláusulas (`engine/data/LICENSE_CMAPS`).
 - Instrument Sans: SIL Open Font License 1.1 (`web/LICENSE_INSTRUMENT_SANS`).

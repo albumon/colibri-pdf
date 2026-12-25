@@ -1,6 +1,8 @@
 //! CMaps incrustados, predefinidos y ToUnicode.
 use crate::doc::Doc;
 use crate::obj::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Default, Clone)]
 pub struct CMap {
@@ -12,8 +14,10 @@ pub struct CMap {
     bfr: Vec<(u32, u32, Vec<u16>)>,
     pub vertical: bool,
     identity: bool,
-    /// Los códigos ya son UTF-16 (CMaps "Uni…").
+    /// Los códigos ya son Unicode (CMaps "Uni…").
     pub unicode: bool,
+    /// Es uno de los que define la norma: da los CID de los juegos de Adobe.
+    pub known: bool,
 }
 
 fn code(s: &[u8]) -> u32 {
@@ -24,6 +28,105 @@ fn u16s(s: &[u8]) -> Vec<u16> {
         return vec![s[0] as u16];
     }
     s.chunks_exact(2).map(|c| (c[0] as u16) << 8 | c[1] as u16).collect()
+}
+
+type Ranges = Vec<(u32, u32, u32)>;
+/// Un CMap de los que define la norma, por su nombre.
+fn predefined(n: &str) -> Option<Rc<CMap>> {
+    static ALL: &[u8] = include_bytes!("../data/cmaps.bin");
+    thread_local!(static CACHE: RefCell<HashMap<usize, Rc<CMap>>> = Default::default());
+    let int = |p: usize, k: usize| ALL[p..p + k].iter().fold(0, |a, v| a << 8 | *v as usize);
+    // Por CMap: nombre, del que parte, espacios de códigos y dónde están sus tramos.
+    let (mut p, mut at, mut list) = (1, 0, vec![]);
+    for _ in 0..ALL[0] {
+        let l = ALL[p] as usize;
+        let (name, q) = (&ALL[p + 1..p + 1 + l], p + 1 + l);
+        let space: Vec<_> = (0..ALL[q + 1] as usize).map(|i| q + 2 + i * 9).map(|q| (ALL[q], int(q + 1, 4) as u32, int(q + 5, 4) as u32)).collect();
+        p = q + 6 + space.len() * 9;
+        let len = int(p - 4, 4);
+        list.push((name, ALL[q] as usize, space, at, len));
+        at += len;
+    }
+    let i = list.iter().position(|e| e.0 == n.as_bytes())?;
+    if let Some(m) = CACHE.with(|c| c.borrow().get(&i).cloned()) {
+        return Some(m);
+    }
+    // Los tramos propios mandan sobre los del CMap del que parte.
+    let (mut ranges, mut k): (Ranges, usize) = (vec![], i);
+    while let Some((_, base, _, at, len)) = list.get(k) {
+        let own = spans(&crate::filter::inflate(&ALL[p + at..p + at + len]));
+        ranges = if ranges.is_empty() { own } else { over(&own, &ranges) };
+        k = *base;
+    }
+    let m = Rc::new(CMap { ranges, space: std::mem::take(&mut list[i].2), vertical: n.ends_with('V'), unicode: n.starts_with("Uni"), known: true, ..Default::default() });
+    CACHE.with(|c| c.borrow_mut().insert(i, m.clone()));
+    Some(m)
+}
+fn spans(b: &[u8]) -> Ranges {
+    let (mut p, mut code, mut cid, mut o) = (0, 0i64, 0i64, vec![]);
+    let mut int = || {
+        let (mut v, mut s) = (0i64, 0);
+        while let Some(c) = b.get(p) {
+            p += 1;
+            v |= (*c as i64 & 127) << s;
+            s += 7;
+            if *c < 128 {
+                return Some(if v & 1 == 0 { v / 2 } else { -(v + 1) / 2 });
+            }
+        }
+        None
+    };
+    while let (Some(a), Some(n), Some(c)) = (int(), int(), int()) {
+        o.push(((code + a) as u32, (code + a + n) as u32, (cid + c) as u32));
+        (code, cid) = (code + a + n, cid + c + n);
+    }
+    o
+}
+/// `low` con `top` por encima; los dos van en orden y sin solaparse.
+fn over(low: &Ranges, top: &Ranges) -> Ranges {
+    let mut o = top.clone();
+    for &(mut a, b, c) in low {
+        let from = a;
+        for t in &top[top.partition_point(|t| t.1 < a)..] {
+            if t.0 > b {
+                break;
+            }
+            if t.0 > a {
+                o.push((a, t.0 - 1, c + a - from));
+            }
+            a = t.1.saturating_add(1);
+        }
+        if a <= b {
+            o.push((a, b, c + a - from));
+        }
+    }
+    o.sort_unstable();
+    o
+}
+/// Carácter de cada CID en un juego de Adobe ("Japan1", "GB1", "CNS1" o "Korea1").
+pub fn collection(order: &str) -> Option<Rc<HashMap<u32, u32>>> {
+    thread_local!(static CACHE: RefCell<HashMap<&'static str, Rc<HashMap<u32, u32>>>> = Default::default());
+    // Con las letras latinas de media anchura, que no salen en el CMap.
+    let (key, name, half) = match order {
+        "Japan1" => ("Japan1", "UniJIS-UTF16-H", 231),
+        "GB1" => ("GB1", "UniGB-UTF16-H", 814),
+        "CNS1" => ("CNS1", "UniCNS-UTF16-H", 13648),
+        "Korea1" => ("Korea1", "UniKS-UTF16-H", 8094),
+        _ => return None,
+    };
+    if let Some(m) = CACHE.with(|c| c.borrow().get(key).cloned()) {
+        return Some(m);
+    }
+    let mut m = HashMap::default();
+    // Los radicales repiten ideogramas: esos, al final.
+    let radical = |u: &u32| (0x2e80..0x2fe0).contains(u) || (0xf900..0xfb00).contains(u);
+    let all = || predefined(name).into_iter().flat_map(|c| c.ranges.clone()).flat_map(|(a, b, c)| (a..=b).map(move |u| (u, c + u - a)));
+    for (u, c) in all().filter(|x| !radical(&x.0)).chain(all().filter(|x| radical(&x.0))).chain((0x20..0x7f).map(|u| (u, half + u - 0x20))) {
+        m.entry(c).or_insert(u);
+    }
+    let m = Rc::new(m);
+    CACHE.with(|c| c.borrow_mut().insert(key, m.clone()));
+    Some(m)
 }
 
 impl CMap {
@@ -47,6 +150,9 @@ impl CMap {
         }
     }
     fn named(n: &str) -> CMap {
+        if let Some(m) = predefined(n) {
+            return (*m).clone();
+        }
         CMap {
             vertical: n.ends_with("-V") || n == "V",
             unicode: n.starts_with("Uni"),
@@ -147,7 +253,9 @@ impl CMap {
                     let sh = 8 * i;
                     (a >> sh & 255..=b >> sh & 255).contains(&(c >> sh & 255))
                 }) {
-                    return (c, n);
+                    // Un par UTF-16 es un solo carácter.
+                    let pair = self.unicode && n == 4;
+                    return (if pair { 0x10000 + ((c >> 16 & 0x3ff) << 10 | c & 0x3ff) } else { c }, n);
                 }
             }
         }
@@ -163,6 +271,10 @@ impl CMap {
             if c <= r.1 {
                 return r.2 + c - r.0;
             }
+        }
+        if self.known {
+            // Fuera del juego de Adobe: que no se confunda con otro CID.
+            return c | 1 << 24;
         }
         if self.identity || (self.ranges.is_empty() && self.one.is_empty()) { c } else { 0 }
     }
@@ -182,5 +294,41 @@ impl CMap {
     }
     pub fn has_uni(&self) -> bool {
         !self.bf.is_empty() || !self.bfr.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Códigos y CID tomados de los CMaps de Adobe.
+    #[test]
+    fn predefinidos() {
+        let run = |n: &str, s: &[u8]| {
+            let m = CMap::named(n);
+            let (c, k) = m.next(s);
+            (m.cid(c), k)
+        };
+        for (n, s, want) in [
+            ("UniJIS-UTF16-H", &[0x30, 0x42][..], (843, 2)),
+            ("UniJIS-UTF16-H", &[0, b'A'], (34, 2)),
+            ("UniJIS-UTF16-H", &[0xd8, 0x40, 0xdc, 0x0b], (13839, 4)),
+            ("UniJIS-UCS2-HW-H", &[0, b'A'], (264, 2)),
+            ("90ms-RKSJ-H", b"A", (264, 1)),
+            ("90msp-RKSJ-H", b"A", (34, 1)),
+            ("90ms-RKSJ-H", &[0x82, 0xa0], (843, 2)),
+            ("90ms-RKSJ-V", &[0x81, 0x41], (7887, 2)),
+            ("90ms-RKSJ-V", &[0x82, 0xa0], (843, 2)),
+            ("H", &[0x24, 0x22], (843, 2)),
+            ("GBK-EUC-H", &[0xd2, 0xbb], (4162, 2)),
+            ("ETen-B5-H", &[0xa4, 0x40], (595, 2)),
+            ("KSCms-UHC-H", &[0xb0, 0xa1], (1086, 2)),
+            ("Identity-H", &[1, 2], (258, 2)),
+        ] {
+            assert_eq!(run(n, s), want, "{n} {s:x?}");
+        }
+        assert!(CMap::named("90ms-RKSJ-V").vertical && CMap::named("V").vertical);
+        for (o, c, u) in [("Japan1", 1200, '一'), ("Japan1", 264, 'A'), ("Korea1", 1086, '가'), ("GB1", 4162, '一'), ("CNS1", 595, '一')] {
+            assert_eq!(collection(o).unwrap().get(&c), Some(&(u as u32)));
+        }
     }
 }
