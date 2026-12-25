@@ -97,6 +97,14 @@ impl Sink for Cut<'_> {
     }
 }
 impl Mask {
+    /// ¿Deja pasar `r` entero, sin tocarlo?
+    fn open(&self, r: &IRect) -> bool {
+        let Some(rs) = &self.runs else { return false };
+        r.y0 >= self.r.y0 && r.y1 <= self.r.y1 && (r.y0..r.y1).all(|y| {
+            let row = rs.row((y - self.r.y0) as usize);
+            row.get(row.partition_point(|q| q.1 <= r.x0)).is_some_and(|q| q.0 <= r.x0 && q.1 >= r.x1 && q.2 == 255)
+        })
+    }
     #[inline]
     fn apply(&self, y: i32, x0: i32, cov: &mut [u8]) {
         let n = cov.len();
@@ -106,7 +114,11 @@ impl Mask {
                 return;
             }
             let mut p = 0;
-            for &(a, b, m) in rs.row((y - self.r.y0) as usize) {
+            let row = rs.row((y - self.r.y0) as usize);
+            for &(a, b, m) in &row[row.partition_point(|r| r.1 <= x0)..] {
+                if a >= x0.saturating_add(n as i32) {
+                    break;
+                }
                 let (a, b) = ((a - x0).clamp(0, n as i32) as usize, (b - x0).clamp(0, n as i32) as usize);
                 if a >= b {
                     continue;
@@ -1963,7 +1975,7 @@ impl<'a> Render<'a> {
         let to = tm.then(&g.ctm);
         let (vx, vy) = ((to.0[0] * g.tz, to.0[1] * g.tz), (to.0[2], to.0[3]));
         let em = slant(vx.0, vx.1).max(slant(vy.0, vy.1)) * g.size.abs();
-        let plain = g.mask.is_none() && g.smask.is_none() && g.blend == Blend::Normal && g.tr.is_none() && g.fill.pat.is_none();
+        let plain = g.smask.is_none() && g.blend == Blend::Normal && g.tr.is_none() && g.fill.pat.is_none();
         if !(em < 0.5) || !plain || g.mode != 0 || f.vertical || f.type3.is_some() || self.text.is_some() {
             return false;
         }
@@ -1974,12 +1986,15 @@ impl<'a> Render<'a> {
         let (x0, y0) = (to.0[4] + vy.0 * up, to.0[5] + vy.1 * up);
         let det = (vx.0 * vy.1 - vx.1 * vy.0).abs() * size * size;
         let (mut adv, mut ink, mut at) = (0., 0f64, (i32::MIN, i32::MIN));
-        let layer = &mut self.layer;
+        let (layer, mask) = (&mut self.layer, g.mask.as_deref());
         let mut flush = |at: (i32, i32), ink: f64| {
-            let a = (ink.min(1.) * 255. + 0.5) as u32;
-            if a > 0 && at.0 >= clip.x0 && at.0 < clip.x1 && at.1 >= clip.y0 && at.1 < clip.y1 {
+            let mut a = [(ink.min(1.) * 255. + 0.5) as u8];
+            if a[0] > 0 && at.0 >= clip.x0 && at.0 < clip.x1 && at.1 >= clip.y0 && at.1 < clip.y1 {
+                if let Some(m) = mask {
+                    m.apply(at.1, at.0, &mut a);
+                }
                 let d = &mut layer.row(at.1, at.0, at.0 + 1)[0];
-                let c = mul(col, a);
+                let c = mul(col, a[0] as u32);
                 *d = c + mul(*d, 255 - (c >> 24));
             }
         };
@@ -2145,7 +2160,7 @@ impl<'a> Render<'a> {
             col = pack(t[0][(col & 255) as usize] as u32, t[1][(col >> 8 & 255) as usize] as u32, t[2][(col >> 16 & 255) as usize] as u32, 255);
         }
         let al = (self.gs.fa.clamp(0., 1.) * 255. + 0.5) as u8;
-        let plain = self.gs.mask.is_none() && self.gs.smask.is_none() && self.gs.blend == Blend::Normal;
+        let plain = self.gs.smask.is_none() && self.gs.blend == Blend::Normal && self.gs.mask.as_ref().is_none_or(|m| m.open(&v));
         let c = mul(col, al as u32);
         let (m, s) = (self.gs.mask.clone(), self.gs.smask.clone());
         for yy in v.y0..v.y1 {
