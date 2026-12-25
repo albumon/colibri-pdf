@@ -353,7 +353,7 @@ fn codestream(b: &[u8], reduce: usize, raw: bool) -> Option<Jpx> {
             let (bb, c) = r.split_at_mut(1);
             for ((y, cb), cr) in a[0].iter_mut().zip(bb[0].iter_mut()).zip(c[0].iter_mut()) {
                 if cods[0].rev {
-                    let g = *y - ((*cb + *cr) / 4.).floor();
+                    let g = *y - floor((*cb + *cr) / 4.);
                     let (r, b) = (*cr + g, *cb + g);
                     (*y, *cb, *cr) = (r, g, b);
                 } else {
@@ -362,6 +362,7 @@ fn codestream(b: &[u8], reduce: usize, raw: bool) -> Option<Jpx> {
                 }
             }
         }
+        let mut line: Vec<u8> = vec![];
         for (i, pl) in planes.iter().enumerate() {
             let c = &comps[i];
             let r = &tcs[i].res[tcs[i].cod.levels - red];
@@ -376,8 +377,10 @@ fn codestream(b: &[u8], reduce: usize, raw: bool) -> Option<Jpx> {
                 let py = (y / c.dy).clamp(r.y0, r.y1 - 1) - r.y0;
                 if c.dx == 1 && cr(ax0, scale) == r.x0 && cr(ax1, scale) == r.x1 {
                     let d = &mut data[((y - oy) * w + r.x0 - ox) * n..];
-                    for (d, v) in d.chunks_mut(n).zip(&pl[py * pw..(py + 1) * pw]) {
-                        d[i] = ((v + off + sh) * k + 0.5) as u8;
+                    line.clear();
+                    line.extend(pl[py * pw..(py + 1) * pw].iter().map(|v| ((v + off + sh) * k + 0.5).clamp(0., 255.) as i32 as u8));
+                    for (d, v) in d.chunks_mut(n).zip(&line) {
+                        d[i] = *v;
                     }
                     continue;
                 }
@@ -915,27 +918,73 @@ fn block(bl: &Block, b: &[u8], band: &Band, cod: &Cod) -> Vec<f32> {
         .collect()
 }
 
-fn lift(a: &mut [f32], n: usize, m: usize, par: usize, f: impl Fn(&mut f32, f32, f32)) {
-    if m == 1 {
-        let a = &mut a[..n];
-        if par == 0 {
-            let y = a[1];
-            f(&mut a[0], y, y);
+/// Parte entera hacia abajo, sin llamadas para que el compilador trate varias a la vez.
+#[inline(always)]
+fn floor(z: f32) -> f32 {
+    let t = z as i32 as f32;
+    if t > z { t - 1. } else { t }
+}
+/// Pasos de la síntesis: a qué paridad tocan (0, la baja frecuencia) y qué hacen con las dos vecinas.
+const K: f32 = 1.230_174_1;
+macro_rules! steps {
+    ($rev:expr, $go:ident) => {
+        if $rev {
+            $go!(0, |v: &mut f32, x: f32, y: f32| *v -= floor((x + y + 2.) / 4.));
+            $go!(1, |v: &mut f32, x: f32, y: f32| *v += floor((x + y) / 2.));
+        } else {
+            $go!(0, |v: &mut f32, x: f32, y: f32| *v -= 0.443_506_85 * (x + y));
+            $go!(1, |v: &mut f32, x: f32, y: f32| *v -= 0.882_911_1 * (x + y));
+            $go!(0, |v: &mut f32, x: f32, y: f32| *v += 0.052_980_12 * (x + y));
+            $go!(1, |v: &mut f32, x: f32, y: f32| *v += 1.586_134_3 * (x + y));
         }
-        let mut i = if par == 0 { 2 } else { 1 };
-        while i + 1 < n {
-            let w: &mut [f32; 3] = (&mut a[i - 1..i + 2]).try_into().unwrap();
-            let (x, y) = (w[0], w[2]);
-            f(&mut w[1], x, y);
-            i += 2;
+    };
+}
+/// Síntesis de una fila, con las frecuencias bajas y altas aún separadas. `odd`: la primera muestra es alta.
+fn across(l: &mut [f32], g: &mut [f32], odd: usize, rev: bool) {
+    if l.len() + g.len() == 1 {
+        g.iter_mut().for_each(|v| *v /= 2.);
+        return;
+    }
+    if !rev {
+        l.iter_mut().for_each(|v| *v *= K);
+        g.iter_mut().for_each(|v| *v *= 1. / K);
+    }
+    // La muestra `i` está entre las `i - 1 + at` e `i + at` de la otra mitad; en los bordes se refleja.
+    #[inline(always)]
+    fn lift(a: &mut [f32], b: &[f32], at: usize, f: impl Fn(&mut f32, f32, f32)) {
+        let (n, e) = (a.len(), b.len() - 1);
+        if n == 0 {
+            return;
         }
-        if i < n {
-            let x = a[n - 2];
-            f(&mut a[i], x, x);
+        let from = 1 - at;
+        if at == 0 {
+            f(&mut a[0], b[0], b[0]);
+        }
+        let mid = e.min(n - from.min(n));
+        for ((v, x), y) in a[from..from + mid].iter_mut().zip(&b[..mid]).zip(&b[1..mid + 1]) {
+            f(v, *x, *y);
+        }
+        if from + mid < n {
+            f(&mut a[n - 1], b[e], b[e]);
+        }
+    }
+    macro_rules! go {
+        (0, $f:expr) => { lift(l, g, odd, $f) };
+        (1, $f:expr) => { lift(g, l, 1 - odd, $f) };
+    }
+    steps!(rev, go);
+}
+/// Síntesis de las columnas de `n` filas de `m` muestras. Los pasos van uno tras otro con una fila de
+/// retraso, y así cada fila se toca mientras sigue en la caché.
+fn down(a: &mut [f32], n: usize, m: usize, odd: usize, rev: bool) {
+    if n == 1 {
+        if odd == 1 {
+            a.iter_mut().for_each(|v| *v /= 2.);
         }
         return;
     }
-    for i in (par..n).step_by(2) {
+    #[inline(always)]
+    fn lift(a: &mut [f32], n: usize, m: usize, i: usize, f: impl Fn(&mut f32, f32, f32)) {
         // Fila i entre sus vecinas, reflejando en los bordes.
         let (up, rest) = a.split_at_mut(i * m);
         let (cur, down) = rest.split_at_mut(m);
@@ -945,30 +994,23 @@ fn lift(a: &mut [f32], n: usize, m: usize, par: usize, f: impl Fn(&mut f32, f32,
             f(v, *x, *y);
         }
     }
-}
-fn synth(a: &mut [f32], n: usize, m: usize, odd: usize, rev: bool) {
-    if n == 1 {
-        if odd == 1 {
-            a.iter_mut().for_each(|v| *v /= 2.);
+    for t in 0..n + 4 {
+        if !rev && t < n {
+            let k = if t % 2 == odd { K } else { 1. / K };
+            a[t * m..(t + 1) * m].iter_mut().for_each(|v| *v *= k);
         }
-        return;
+        let mut late = 1;
+        macro_rules! go {
+            ($p:expr, $f:expr) => {
+                if t >= late && t - late < n && (t - late) % 2 == odd ^ $p {
+                    lift(a, n, m, t - late, $f);
+                }
+                late += 1;
+            };
+        }
+        steps!(rev, go);
+        let _ = late;
     }
-    // `odd`: paridad de la primera muestra; las pares absolutas empiezan en ese índice.
-    let (ev, od) = (odd, 1 - odd);
-    if rev {
-        lift(a, n, m, ev, |v, x, y| *v -= ((x + y + 2.) / 4.).floor());
-        lift(a, n, m, od, |v, x, y| *v += ((x + y) / 2.).floor());
-        return;
-    }
-    const K: f32 = 1.230_174_1;
-    for i in 0..n {
-        let k = if i % 2 == ev { K } else { 1. / K };
-        a[i * m..(i + 1) * m].iter_mut().for_each(|v| *v *= k);
-    }
-    lift(a, n, m, ev, |v, x, y| *v -= 0.443_506_85 * (x + y));
-    lift(a, n, m, od, |v, x, y| *v -= 0.882_911_1 * (x + y));
-    lift(a, n, m, ev, |v, x, y| *v += 0.052_980_12 * (x + y));
-    lift(a, n, m, od, |v, x, y| *v += 1.586_134_3 * (x + y));
 }
 
 /// Decodifica todos los bloques que hacen falta, repartidos entre hilos: son independientes.
@@ -1022,21 +1064,88 @@ fn reconstruct(tc: &TileC, blocks: Vec<Vec<f32>>, red: usize) -> Vec<f32> {
         let (ox, oy) = (r.x0 & 1, r.y0 & 1);
         let lw = r.x1.div_ceil(2) - r.x0.div_ceil(2);
         let hw = w - lw;
-        // Entrelazar las cuatro subbandas.
-        for y in 0..h {
-            let hi = (y + oy) & 1;
-            let sy = (y + oy) / 2 - if hi == 0 { oy } else { 0 };
-            let (l, g, row) = (if hi == 0 { &ll } else { &bs[1] }, if hi == 0 { &bs[0] } else { &bs[2] }, &mut o[y * w..(y + 1) * w]);
-            for x in 0..lw {
-                row[x * 2 + ox] = l.get(sy * lw + x).copied().unwrap_or(0.);
+        let (mut lo, mut hi) = (vec![0f32; lw], vec![0f32; hw]);
+        let fill = |to: &mut [f32], from: &[f32], y: usize| match from.get(y * to.len()..(y + 1) * to.len()) {
+            Some(f) => to.copy_from_slice(f),
+            None => to.fill(0.),
+        };
+        for (y, row) in o.chunks_exact_mut(w).enumerate() {
+            let high = (y + oy) & 1;
+            let sy = (y + oy) / 2 - if high == 0 { oy } else { 0 };
+            fill(&mut lo, if high == 0 { &ll } else { &bs[1] }, sy);
+            fill(&mut hi, if high == 0 { &bs[0] } else { &bs[2] }, sy);
+            across(&mut lo, &mut hi, ox, tc.cod.rev);
+            // Se entrelazan ya sintetizadas.
+            let (a, b) = if ox == 0 { (&lo, &hi) } else { (&hi, &lo) };
+            let k = w / 2;
+            for ((p, a), b) in row.chunks_exact_mut(2).zip(&a[..k]).zip(&b[..k]) {
+                (p[0], p[1]) = (*a, *b);
             }
-            for x in 0..hw {
-                row[x * 2 + 1 - ox] = g.get(sy * hw + x).copied().unwrap_or(0.);
+            if w % 2 == 1 {
+                row[w - 1] = a[k];
             }
-            synth(row, w, 1, ox, tc.cod.rev);
         }
-        synth(&mut o, h, w, oy, tc.cod.rev);
+        down(&mut o, h, w, oy, tc.cod.rev);
         ll = o;
     }
     ll
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// La síntesis, muestra a muestra y paso a paso, como la escribe la norma.
+    fn plain(a: &mut [f32], odd: usize, rev: bool) {
+        let n = a.len();
+        if n == 1 {
+            if odd == 1 { a[0] /= 2. }
+            return;
+        }
+        if !rev {
+            a.iter_mut().enumerate().for_each(|(i, v)| *v *= if i % 2 == odd { K } else { 1. / K });
+        }
+        macro_rules! go {
+            ($p:expr, $f:expr) => {
+                for i in (odd ^ $p..n).step_by(2) {
+                    let (x, y) = (if i == 0 { a[1] } else { a[i - 1] }, if i + 1 == n { a[n - 2] } else { a[i + 1] });
+                    $f(&mut a[i], x, y);
+                }
+            };
+        }
+        steps!(rev, go);
+    }
+    #[test]
+    fn ondas_por_filas_y_columnas() {
+        let mut seed = 1u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 20) as f32 - 2048.
+        };
+        for n in 1..40 {
+            for (odd, rev) in [(0, true), (1, true), (0, false), (1, false)] {
+                let m = 3;
+                let a: Vec<f32> = (0..n * m).map(|_| rnd()).collect();
+                let mut whole = a.clone();
+                down(&mut whole, n, m, odd, rev);
+                for c in 0..m {
+                    let mut want: Vec<f32> = a[c..].iter().step_by(m).copied().collect();
+                    let half = |k: usize| want.iter().skip(odd ^ k).step_by(2).copied().collect::<Vec<_>>();
+                    let (mut l, mut g) = (half(0), half(1));
+                    plain(&mut want, odd, rev);
+                    across(&mut l, &mut g, odd, rev);
+                    for (i, w) in want.iter().enumerate() {
+                        assert_eq!(whole[i * m + c], *w, "columna de {n}, {odd} {rev}");
+                        assert_eq!(if i % 2 == odd { l[i / 2] } else { g[i / 2] }, *w, "fila de {n}, {odd} {rev}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn hacia_abajo() {
+        for i in -400..400 {
+            let v = i as f32 / 8.;
+            assert_eq!(floor(v), v.floor());
+        }
+    }
 }
