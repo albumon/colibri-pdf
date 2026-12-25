@@ -1671,7 +1671,8 @@ impl<'a> Render<'a> {
         let (dw, dh) = (ctm.0[0].hypot(ctm.0[1]).max(0.5), ctm.0[2].hypot(ctm.0[3]).max(0.5));
         let known = !self.doc.get2(&s.dict, "Width", "W").is_null();
         let scale = if known { (w / dw).min(h / dh).clamp(1. / 64., 64.) } else { 1. };
-        let key = (s.id.0, (scale.log2() * 4.).floor() as i32);
+        let flat = ctm.0[1].abs() < 1e-6 && ctm.0[2].abs() < 1e-6;
+        let key = (s.id.0, (scale.log2() * 4.).floor() as i32 * 2 + flat as i32);
         let hit = if s.id.0 > 0 { self.c.images.borrow().iter().position(|e| e.0 == key) } else { None };
         let img = if let Some(i) = hit {
             let mut c = self.c.images.borrow_mut();
@@ -1679,7 +1680,7 @@ impl<'a> Render<'a> {
             c.push(e.clone());
             e.1
         } else {
-            let Some(i) = image::load(self.doc, s, res, scale) else { return };
+            let Some(i) = image::load(self.doc, s, res, scale, flat) else { return };
             let i = Rc::new(i);
             if s.id.0 > 0 {
                 let mut c = self.c.images.borrow_mut();
@@ -1736,49 +1737,59 @@ impl<'a> Render<'a> {
         // Muestras diminutas muy ampliadas (muestrarios, códigos QR): bordes nítidos.
         let hard = !smooth && if st { step < 0.15 && img.w * img.h < 1024 } else { step < 0.4 && (step < 0.15 || img.w * img.h < 40_000) };
         let two = step > 1.25;
-        let clip = self.gs.clip;
-        let sep = (!one && !hard && q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9).then(|| {
-            let taps = 1 + two as usize;
-            let mut t = Vec::with_capacity(clip.w() * taps);
+        // Solo la parte de la página que toca la imagen.
+        let bm = m.bbox([0., 0., 1., 1.]);
+        let clip = self.gs.clip.and(&IRect::out([bm[0] - 1., bm[1] - 1., bm[2] + 1., bm[3] + 1.]));
+        if clip.empty() {
+            return;
+        }
+        // Sin giro, la reducción es exacta: cada píxel promedia la zona de la imagen que le toca en
+        // su sitio de verdad, sin el ajuste a píxeles enteros.
+        let flat = q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9;
+        let area = (two && !hard && flat).then(|| ctm.inv()).flatten().map(|inv| {
+            let q = inv.then(&Mat([iw, 0., 0., -ih, 0., ih]));
+            let cols = image::Area::new(clip.w(), img.w, |i| (q.pt((clip.x0 + i as i32) as f64, 0.).0, q.pt((clip.x0 + i as i32 + 1) as f64, 0.).0));
+            let rows = image::Area::new(clip.h(), img.h, |i| (q.pt(0., (clip.y0 + i as i32) as f64).1, q.pt(0., (clip.y0 + i as i32 + 1) as f64).1));
+            let (lo, hi) = cols.span();
+            // La última fila sumada se guarda: una fila puede llegar en varios tramos.
+            (cols, rows, lo, hi, RefCell::new((i32::MIN, vec![0u64; hi.saturating_sub(lo)])))
+        });
+        let sep = (!one && !hard && area.is_none() && q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9).then(|| {
+            let mut t = Vec::with_capacity(clip.w());
             let (mut lo, mut hi) = (usize::MAX, 0);
             for x in clip.x0..clip.x1 {
-                let u = q.pt(x as f64 + 0.5, 0.).0;
-                for k in 0..taps {
-                    let s = crate::image::tap(if two { u + (k as f64 - 0.5) * q.0[0].abs() / 2. } else { u }, img.w);
-                    lo = lo.min(s.0 as usize);
-                    hi = hi.max(s.1 as usize + 1);
-                    t.push(s);
-                }
+                let s = image::tap(q.pt(x as f64 + 0.5, 0.).0, img.w);
+                lo = lo.min(s.0 as usize);
+                hi = hi.max(s.1 as usize + 1);
+                t.push(s);
             }
-            (t, lo.min(hi), hi, RefCell::new((vec![0u32; hi], vec![0u32; hi])))
+            (t, lo.min(hi), hi, RefCell::new(vec![0u32; hi]))
         });
         let f = |y: i32, x0: i32, o: &mut [u32]| {
             let (mut u, mut v) = q.pt(x0 as f64 + 0.5, y as f64 + 0.5);
             let (du, dv) = (q.0[0], q.0[1]);
-            if let Some((tab, lo, hi, buf)) = &sep {
-                let (r1, r2) = &mut *buf.borrow_mut();
+            if let Some((cols, rows, lo, hi, buf)) = &area {
+                let (at, acc) = &mut *buf.borrow_mut();
+                if *at != y {
+                    *at = y;
+                    acc.fill(0);
+                    let (j, w) = rows.get((y - clip.y0) as usize);
+                    for (j, w) in (j..).zip(w) {
+                        image::add_row(acc, &img.px[j * img.w + lo..j * img.w + hi], *w);
+                    }
+                }
+                for (i, p) in o.iter_mut().enumerate() {
+                    let (k, w) = cols.get((x0 - clip.x0) as usize + i);
+                    *p = image::sum_cols(&acc[k - lo..], w);
+                }
+            } else if let Some((tab, lo, hi, buf)) = &sep {
+                let r = &mut *buf.borrow_mut();
                 let (lo, hi) = (*lo, *hi);
-                let line = |v: f64, r: &mut [u32]| {
-                    let (a, b, t) = crate::image::tap(v, img.h);
-                    let (a, b) = (a as usize * img.w, b as usize * img.w);
-                    crate::image::mix_rows(&img.px[a + lo..a + hi], &img.px[b + lo..b + hi], t, &mut r[lo..hi]);
-                };
-                let k = (x0 - clip.x0) as usize;
-                if two {
-                    let d = q.0[3].abs() / 4.;
-                    line(v - d, r1);
-                    line(v + d, r2);
-                    crate::image::avg_rows(&mut r1[lo..hi], &r2[lo..hi]);
-                    for (p, t) in o.iter_mut().zip(tab[k * 2..].chunks_exact(2)) {
-                        let g = |t: &(u32, u32, u32)| mix(r1[t.0 as usize], r1[t.1 as usize], t.2);
-                        let (a, b) = (g(&t[0]), g(&t[1]));
-                        *p = (a & b) + ((a ^ b) >> 1 & 0x7f7f7f7f);
-                    }
-                } else {
-                    line(v, r1);
-                    for (p, t) in o.iter_mut().zip(&tab[k..]) {
-                        *p = mix(r1[t.0 as usize], r1[t.1 as usize], t.2);
-                    }
+                let (a, b, t) = image::tap(v, img.h);
+                let (a, b) = (a as usize * img.w, b as usize * img.w);
+                image::mix_rows(&img.px[a + lo..a + hi], &img.px[b + lo..b + hi], t, &mut r[lo..hi]);
+                for (p, t) in o.iter_mut().zip(&tab[(x0 - clip.x0) as usize..]) {
+                    *p = mix(r[t.0 as usize], r[t.1 as usize], t.2);
                 }
             } else if one {
                 let r = (v.max(0.) as usize).min(img.h - 1) * img.w;
