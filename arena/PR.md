@@ -34,7 +34,7 @@ El adaptador, `colibri-arena`, vive en el repositorio del motor (`engine/src/bin
 
 No he medido los demás monstruos, la conformidad, la estabilidad ni la interactividad de la arena.
 
-**Código de otros:** lleva las tipografías de sustitución de Foxit que distribuye PDFium (BSD de 3 cláusulas) y la aproximación polinómica de CMYK a RGB de pdf.js (Apache-2.0).
+**Código de otros:** lleva las tipografías de sustitución de Foxit que distribuye PDFium (BSD de 3 cláusulas) y el perfil de color CGATS TR 001 de Compact ICC Profiles para el CMYK (CC0).
 
 El motor y este PR se han escrito con ayuda de Claude Code.
 
