@@ -30,7 +30,15 @@ impl Layer {
                 v.resize(n, c);
                 v
             }
-            None => vec![c; n],
+            None => {
+                let mut v = vec![c; n];
+                // Recién pedida, la memoria a cero no existe hasta que se toca, y leerla antes de
+                // escribir la hace pasar dos veces por el sistema: se toca escribiendo.
+                if c == 0 && n > 1 << 14 {
+                    v.iter_mut().step_by(1 << 10).for_each(|p| *p = std::hint::black_box(0));
+                }
+                v
+            }
         };
         Layer { r, px }
     }
