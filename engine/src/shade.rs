@@ -161,6 +161,10 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
     let ty = doc.get(d, "ShadingType").int()?;
     let cs = Cs::load(doc, d.get("ColorSpace")?, res)?;
     let f = d.get("Function").and_then(|o| Func::load(doc, o));
+    // Una función que no va de la posición a los componentes del color no dice qué pintar.
+    if f.as_ref().and_then(|f| f.arity()).is_some_and(|a| a != (if ty == 1 { 2 } else { 1 }, cs.n())) {
+        return None;
+    }
     let inv = m.inv();
     let dom = doc.nums(d, "Domain");
     let bbox = doc.nums(d, "BBox").filter(|b| b.len() == 4).map(|b| crate::doc::norm([b[0], b[1], b[2], b[3]]));

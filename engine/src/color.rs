@@ -33,6 +33,21 @@ fn clampr(v: &mut [f64], r: &[f64]) {
 }
 
 impl Func {
+    /// Cuántos valores toma y cuántos da; la identidad vale con cualquiera.
+    pub fn arity(&self) -> Option<(usize, usize)> {
+        Some(match self {
+            Func::Sampled { size, range, .. } => (size.len(), range.len() / 2),
+            Func::Ps { dom, range, .. } => (dom.len() / 2, range.len() / 2),
+            Func::Exp { c0, c1, .. } => (1, c0.len().max(c1.len())),
+            Func::Stitch { f, .. } => (1, f.first()?.arity()?.1),
+            Func::Multi(f) => {
+                let a = f.iter().map(|f| f.arity()).collect::<Option<Vec<_>>>()?;
+                let n = a.first()?.0;
+                if a.iter().any(|a| a.0 != n) { (0, 0) } else { (n, a.iter().map(|a| a.1).sum()) }
+            }
+            Func::Identity => return None,
+        })
+    }
     pub fn load(doc: &Doc, o: &Obj) -> Option<Func> {
         Self::load_d(doc, o, 0)
     }
