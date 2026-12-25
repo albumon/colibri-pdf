@@ -136,14 +136,15 @@ impl Doc {
         let Some(e) = t.get("Encrypt") else { return Ok(()) };
         let e = self.resolve(e);
         let Some(ed) = e.dict() else { return Ok(()) };
-        // Los filtros de cifrado también pueden ser objetos indirectos.
-        fn deep(d: &Doc, o: &Obj, n: u32) -> Obj {
-            match d.resolve(o) {
-                Obj::Dict(x) if n < 4 => Obj::Dict(Rc::new(Dict(x.0.iter().map(|(k, v)| (k.clone(), deep(d, v, n + 1))).collect()))),
-                o => o,
-            }
+        // Solo lo que hace falta: cualquier valor puede ser indirecto y un archivo hostil los encadena a miles.
+        let flat = |d: &Dict, keys: &[&str]| Dict(keys.iter().filter_map(|k| Some(((*k).into(), self.resolve(d.get(k)?)))).collect());
+        let src = ed;
+        let mut ed = flat(src, &["Filter", "V", "R", "Length", "P", "O", "U", "OE", "UE", "EncryptMetadata", "StmF", "StrF"]);
+        let used: Vec<String> = ["StmF", "StrF"].iter().filter_map(|k| ed.get(k)?.name().map(Into::into)).collect();
+        if let Some(cf) = src.get("CF").map(|o| self.resolve(o)).as_ref().and_then(|o| o.dict()) {
+            let one = |k: &String| Some((k.as_str().into(), Obj::Dict(Rc::new(flat(self.resolve(cf.get(k)?).dict()?, &["CFM"])))));
+            ed.0.push(("CF".into(), Obj::Dict(Rc::new(Dict(used.iter().filter_map(one).collect())))));
         }
-        let ed = Dict(ed.0.iter().map(|(k, v)| (k.clone(), deep(self, v, 1))).collect());
         let id = self.get(&t, "ID").arr().and_then(|a| a.first().map(|o| self.resolve(o)));
         let id0 = id.as_ref().and_then(|o| o.str()).unwrap_or(&[]).to_vec();
         match Crypt::new(&ed, &id0, pw) {
