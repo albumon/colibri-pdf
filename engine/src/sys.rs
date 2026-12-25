@@ -138,4 +138,13 @@ mod tests {
             assert!(!p.is_empty() && w > 0.9);
         }
     }
+    /// Con tantos píxeles, ejecutar las instrucciones de una fuente corriente apenas mueve nada.
+    #[test]
+    fn instrucciones_sin_sorpresas() {
+        for p in DIRS.iter().flat_map(|d| SANS.iter().chain(&SERIF).flatten().map(move |n| format!("{d}{n}"))) {
+            let Some(t) = std::fs::read(&p).ok().and_then(TrueType::parse) else { continue };
+            let Some((far, n)) = t.far_from_hinted() else { continue };
+            assert!(far * 20 < n, "{p}: {far} de {n}");
+        }
+    }
 }
