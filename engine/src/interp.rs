@@ -17,7 +17,35 @@ pub struct Layer {
 }
 impl Layer {
     fn new(r: IRect, c: u32) -> Layer {
-        Layer { r, px: vec![c; r.w() * r.h()] }
+        let n = r.w() * r.h();
+        // Pedir y devolver bloques grandes al sistema por cada grupo cuesta más que pintarlo.
+        let old = SPARE.with(|s| {
+            let mut s = s.borrow_mut();
+            let i = s.iter().position(|v| (n..=n.saturating_mul(4)).contains(&v.capacity()))?;
+            Some(s.swap_remove(i))
+        });
+        let px = match old {
+            Some(mut v) => {
+                v.clear();
+                v.resize(n, c);
+                v
+            }
+            None => vec![c; n],
+        };
+        Layer { r, px }
+    }
+    /// Deja la memoria para la siguiente capa.
+    fn done(self) {
+        let n = self.px.capacity();
+        if (1 << 12..=SPARE_MAX).contains(&n) {
+            SPARE.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.iter().map(|v| v.capacity()).sum::<usize>() + n > SPARE_MAX {
+                    s.clear();
+                }
+                s.push(self.px);
+            });
+        }
     }
     fn line(&self, y: i32, x0: i32, x1: i32) -> &[u32] {
         let o = (y - self.r.y0) as usize * self.r.w();
@@ -29,6 +57,9 @@ impl Layer {
         &mut self.px[o + (x0 - self.r.x0) as usize..o + (x1 - self.r.x0) as usize]
     }
 }
+/// Píxeles que se guardan como mucho para reutilizar, por hilo.
+const SPARE_MAX: usize = 4 << 20;
+thread_local!(static SPARE: RefCell<Vec<Vec<u32>>> = const { RefCell::new(vec![]) });
 /// Máscara de 8 bits; fuera de `r` vale `out`.
 pub struct Mask {
     r: IRect,
@@ -548,11 +579,35 @@ fn composite(l: &mut Layer, cov: &mut [u8], buf: &mut Vec<u32>, src: &Source, ma
             }
         }
     } else {
-        for i in 0..n {
-            if cov[i] != 0 {
-                let p = mul(s[i], cov[i] as u32);
+        blend_row(d, s, cov, blend);
+    }
+}
+fn blend_row(d: &mut [u32], s: &[u32], cov: &[u8], blend: Blend) {
+    // Las mezclas corrientes se pueden hacer con enteros y sin deshacer la opacidad. `f` recibe
+    // fondo y dibujo, premultiplicados, y sus opacidades; da el canal multiplicado por 255.
+    #[inline(always)]
+    fn go(d: &mut [u32], s: &[u32], cov: &[u8], f: impl Fn(u32, u32, u32, u32) -> u32) {
+        for ((d, s), c) in d.iter_mut().zip(s).zip(cov) {
+            let p = mul(*s, *c as u32);
+            let (sa, da) = (p >> 24, *d >> 24);
+            let a = (255 * (sa + da) - sa * da + 127) / 255;
+            let g = |i: u32| ((f(*d >> i & 255, p >> i & 255, da, sa) + 127) / 255).min(a) << i;
+            let v = g(0) | g(8) | g(16) | a << 24;
+            *d = if sa == 0 { *d } else { v };
+        }
+    }
+    // Lo que se ve de cada uno donde no está el otro.
+    let rest = |b: u32, s: u32, da: u32, sa: u32| b * (255 - sa) + s * (255 - da);
+    match blend {
+        Blend::Multiply => go(d, s, cov, |b, s, da, sa| rest(b, s, da, sa) + b * s),
+        Blend::Screen => go(d, s, cov, |b, s, _, _| 255 * (b + s) - b * s),
+        Blend::Darken => go(d, s, cov, |b, s, da, sa| rest(b, s, da, sa) + (b * sa).min(s * da)),
+        Blend::Lighten => go(d, s, cov, |b, s, da, sa| rest(b, s, da, sa) + (b * sa).max(s * da)),
+        _ => {
+            for ((d, s), c) in d.iter_mut().zip(s).zip(cov) {
+                let p = mul(*s, *c as u32);
                 if p >> 24 != 0 {
-                    d[i] = blend_px(d[i], p, blend);
+                    *d = blend_px(*d, p, blend);
                 }
             }
         }
@@ -814,6 +869,7 @@ impl<'a> Render<'a> {
         if let Some(p) = paper {
             let l = std::mem::replace(&mut self.layer, p);
             self.blit_layer(&l, 1.);
+            l.done();
         }
         self.annots(d);
     }
@@ -1290,6 +1346,7 @@ impl<'a> Render<'a> {
             self.cov = cov;
             let l = std::mem::replace(&mut self.layer, prev);
             self.blit_layer(&l, alpha);
+            l.done();
         } else {
             // Celda única a resolución de dispositivo, muestreada con módulo. Las diminutas y
             // las que llevan otros mosaicos dentro se pintan más grandes, y cada píxel promedia la zona exacta que cubre.
@@ -1601,6 +1658,7 @@ impl<'a> Render<'a> {
                 } else {
                     self.blit_layer(&l, self.gs.fa);
                 }
+                l.done();
             } else {
                 if grp.dict().is_some() {
                     // Un grupo empieza con los trazos opacos: su alfa es solo para objetos sueltos.
@@ -1746,6 +1804,7 @@ impl<'a> Render<'a> {
                 *o = map[v.min(255) as usize];
             }
         }
+        l.done();
         Some(Rc::new(Mask { r, a, out, runs: None }))
     }
 
@@ -2816,6 +2875,25 @@ impl<'a> Render<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Las mezclas con enteros dan lo mismo que la fórmula de la norma.
+    #[test]
+    fn mezclas_con_enteros() {
+        let mut s = 5u32;
+        let mut px = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let a = [0, 255, s >> 24, 128][(s >> 9 & 3) as usize];
+            pack((s >> 10 & 255) * a / 255, (s >> 16 & 255) * a / 255, (s >> 22 & 255) * a / 255, a)
+        };
+        for b in [Blend::Multiply, Blend::Screen, Blend::Darken, Blend::Lighten] {
+            let (d, s): (Vec<u32>, Vec<u32>) = (0..200_000).map(|_| (px(), px())).unzip();
+            let mut o = d.clone();
+            blend_row(&mut o, &s, &vec![255; d.len()], b);
+            for ((o, d), s) in o.iter().zip(&d).zip(&s) {
+                let want = if s >> 24 == 0 { *d } else { blend_px(*d, *s, b) };
+                assert_eq!(*o, want, "{b:?} {d:08x} {s:08x}");
+            }
+        }
+    }
     /// Dos cuadros a media opacidad en un grupo de knockout: el segundo no se mezcla con el primero.
     #[test]
     fn knockout() {
