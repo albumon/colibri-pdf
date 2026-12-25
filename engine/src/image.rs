@@ -52,7 +52,11 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, dep
         // Hasta cuatro muestras por píxel, sin pasar de 16 millones.
         let fine = (scale / 4.).max((w as f64 * h as f64 / (1 << 24) as f64).sqrt()).ceil() as usize;
         let r = if area { fine.clamp(1, scale as usize) } else { scale as usize };
-        if let Some(i) = giant(doc, s, w, h, cs.as_ref(), r) {
+        if let Some(i) = giant(doc, s, w, h, cs.as_ref(), r, 128 << 20) {
+            return Some(i);
+        }
+        // Las grandes a secas, igual, si promediar antes de pasar a color no cambia nada.
+        if let Some(i) = cs.as_ref().filter(|c| c.n() == 1 || matches!(***c, Cs::Rgb)).and_then(|c| giant(doc, s, w, h, Some(c), scale as usize, 4 << 20)) {
             return Some(i);
         }
     }
@@ -175,13 +179,13 @@ fn load_d(doc: &Doc, s: &Stream, res: Option<&Dict>, scale: f64, area: bool, dep
     Some(img)
 }
 
-/// Imagen de cientos de megabytes sin comprimir: se reduce por áreas según se descomprime, sin
+/// Imagen de `least` bytes o más sin comprimir: se reduce por áreas según se descomprime, sin
 /// llegar a tenerla entera en memoria.
-fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Arc<Cs>>, r: usize) -> Option<Img> {
+fn giant(doc: &Doc, s: &Stream, w: usize, h: usize, cs: Option<&Arc<Cs>>, r: usize, least: usize) -> Option<Img> {
     let cs = cs?;
     let n = cs.n();
     let rb = w.checked_mul(n)?;
-    if n == 0 || n > 4 || rb.checked_mul(h)? < 128 << 20 || ["Mask", "SMask"].iter().any(|k| !doc.get(&s.dict, k).is_null()) {
+    if n == 0 || n > 4 || rb.checked_mul(h)? < least || ["Mask", "SMask"].iter().any(|k| !doc.get(&s.dict, k).is_null()) {
         return None;
     }
     // Un `Decode` que no cambia nada no estorba.
