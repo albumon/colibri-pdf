@@ -259,6 +259,31 @@ pub fn shader(doc: &Doc, sh: &Obj, res: Option<&Dict>, m: &Mat, region: IRect, n
         let (dx, dy, dr) = (c[3] - c[0], c[4] - c[1], c[5] - c[2]);
         let a = dx * dx + dy * dy - dr * dr;
         return Some(Box::new(move |y, x0, o| {
+            if bbox.is_none() && a.abs() >= 1e-9 {
+                // Lo corriente, de ocho en ocho y sin saltos: el compilador hace varios puntos a la vez.
+                // Con las mismas cuentas y en el mismo orden que abajo.
+                for (g, o) in o.chunks_mut(8).enumerate() {
+                    let (mut to, mut on) = ([0f64; 8], [false; 8]);
+                    for i in 0..8 {
+                        let (u, v) = inv.pt(x0 as f64 + (g * 8 + i) as i32 as f64 + 0.5, y as f64 + 0.5);
+                        let (px, py) = (u - c[0], v - c[1]);
+                        let b = px * dx + py * dy + c[2] * dr;
+                        let q = px * px + py * py - c[2] * c[2];
+                        let disc = b * b - a * q;
+                        // Raíz de un negativo: no es un número, y ninguna comparación con él se cumple.
+                        let r = disc.sqrt();
+                        let (s, t) = ((b + r) / a, (b - r) / a);
+                        let (s, t) = if s > t { (s, t) } else { (t, s) };
+                        let ok = |s: f64| (c[2] + s * dr >= 0.) & ((s >= 0.) | (e0 & (s < 0.))) & ((s <= 1.) | (e1 & (s > 1.)));
+                        to[i] = if ok(s) { s } else { t };
+                        on[i] = ok(s) | ok(t);
+                    }
+                    for ((p, s), on) in o.iter_mut().zip(to).zip(on) {
+                        *p = if on { col.at(s) } else { 0 };
+                    }
+                }
+                return;
+            }
             for (i, p) in o.iter_mut().enumerate() {
                 *p = 0;
                 let (u, v) = inv.pt(x0 as f64 + i as f64 + 0.5, y as f64 + 0.5);
