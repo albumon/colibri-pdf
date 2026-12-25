@@ -376,6 +376,8 @@ pub struct Render<'a> {
     base: Mat,
     night: bool,
     nocolor: bool,
+    /// Dentro de una letra de fuente Type3.
+    letter: bool,
     hidden: u32,
     depth: u32,
     cov: Vec<u8>,
@@ -724,6 +726,7 @@ impl<'a> Render<'a> {
             base,
             night: night_,
             nocolor: false,
+            letter: false,
             hidden: 0,
             depth: 0,
             cov: vec![0; r.w() + 1],
@@ -1775,7 +1778,8 @@ impl<'a> Render<'a> {
             }
         }
         let smooth = matches!(self.doc.get2(&s.dict, "Interpolate", "I"), Obj::Bool(true));
-        self.draw_img(conv.as_ref().unwrap_or(&img), &ctm, true, smooth);
+        // Una letra hecha con una imagen va donde le toca: ajustada a píxeles enteros engordaría.
+        self.draw_img(conv.as_ref().unwrap_or(&img), &ctm, !self.letter, smooth);
     }
     fn draw_img(&mut self, img: &Img, ctm: &Mat, snap: bool, smooth: bool) {
         let bb = ctm.bbox([0., 0., 1., 1.]);
@@ -2257,6 +2261,7 @@ impl<'a> Render<'a> {
         // Se guarda para otras veces: con su opacidad, aunque ahora solo interese la forma.
         let shape = std::mem::replace(&mut self.shape, false);
         let nc = self.nocolor;
+        let letter = std::mem::replace(&mut self.letter, true);
         let q = Mat([m.0[0], m.0[1], m.0[2], m.0[3], sx as f64 / 4., sy as f64 / 4.]);
         let bb = d1.as_ref().map(|d| IRect::out(q.bbox([d[2], d[3], d[4], d[5]]))).filter(|r| r.w() > 0 && r.h() > 0 && r.w() < 256 && r.h() < 256);
         self.gs.line = Stroke { width: 1., cap: 0, join: 0, miter: 10., dash: vec![], phase: 0. };
@@ -2287,6 +2292,7 @@ impl<'a> Render<'a> {
             self.gs = save;
         }
         self.nocolor = nc;
+        self.letter = letter;
         self.shape = shape;
         self.depth -= 1;
     }
