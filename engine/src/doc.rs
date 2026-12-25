@@ -1000,13 +1000,18 @@ impl Doc {
         }
         *self.hidden_oc.borrow_mut() = off;
     }
-    fn oc_expr(&self, a: &[Obj], off: &[u32], n: u32) -> bool {
+    /// `left` acota el trabajo: una expresión puede repetirse a sí misma muchas veces.
+    fn oc_expr(&self, a: &[Obj], off: &[u32], n: u32, left: &Cell<u32>) -> bool {
         let ev = |o: &Obj| match o {
             Obj::Ref(k, _) if off.contains(k) => false,
-            o => match self.resolve(o) {
-                Obj::Arr(a) if n < 16 => self.oc_expr(&a, off, n + 1),
-                _ => true,
-            },
+            _ if left.get() == 0 => true,
+            o => {
+                left.set(left.get() - 1);
+                match self.resolve(o) {
+                    Obj::Arr(a) if n < 16 => self.oc_expr(&a, off, n + 1, left),
+                    _ => true,
+                }
+            }
         };
         let Some((op, rest)) = a.split_first() else { return true };
         match self.resolve(op).name() {
@@ -1016,10 +1021,8 @@ impl Doc {
         }
     }
     pub fn oc_visible(&self, o: &Obj) -> bool {
+        // Aunque no haya capas apagadas hay que mirar: `AllOff` y `Not` piden justo lo contrario.
         let off = self.hidden_oc.borrow();
-        if off.is_empty() {
-            return true;
-        }
         if let Obj::Ref(n, _) = o {
             if off.contains(n) {
                 return false;
@@ -1031,7 +1034,7 @@ impl Doc {
             return true;
         }
         if let Obj::Arr(a) = self.get(d, "VE") {
-            return self.oc_expr(&a, &off, 0);
+            return self.oc_expr(&a, &off, 0, &Cell::new(10_000));
         }
         let list: Vec<bool> = match d.get("OCGs") {
             Some(Obj::Ref(n, _)) => match self.load(*n) {
