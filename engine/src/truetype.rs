@@ -12,6 +12,9 @@ pub struct TrueType {
     /// (plataforma, codificación, desplazamiento)
     cmaps: Vec<(u16, u16, usize)>,
     pub names: HashMap<String, u16>,
+    /// Dónde empieza `glyf` en el archivo, si se lee a trozos.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    far: usize,
 }
 
 impl TrueType {
@@ -37,7 +40,7 @@ impl TrueType {
         Some(f.b.get(o..(o + l).min(f.b.len()))?.to_vec())
     }
     fn dir(b: Vec<u8>) -> Option<TrueType> {
-        let mut f = TrueType { b, tabs: HashMap::default(), upem: 1000., long: false, count: 0, nhm: 0, cmaps: vec![], names: HashMap::default() };
+        let mut f = TrueType { b, tabs: HashMap::default(), upem: 1000., long: false, count: 0, nhm: 0, cmaps: vec![], names: HashMap::default(), far: 0 };
         let mut p = 0;
         if f.b.get(..4)? == b"ttcf" {
             p = f.u32(12);
@@ -57,7 +60,78 @@ impl TrueType {
         Some(f)
     }
     pub fn parse(b: Vec<u8>) -> Option<TrueType> {
-        let mut f = Self::dir(b)?;
+        Self::dir(b)?.ready()
+    }
+    /// Abre una fuente leyendo solo sus índices: los contornos quedan a cero hasta pedirlos con
+    /// `fetch`. `read` da los bytes de una posición. Si los contornos son CFF, van aparte.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sparse(read: &mut dyn FnMut(usize, usize) -> Option<Vec<u8>>) -> Option<(TrueType, Option<Vec<u8>>)> {
+        let n = |b: &[u8], p: usize, k: usize| b.get(p..p + k).map(|b| b.iter().fold(0, |a, v| a << 8 | *v as usize));
+        let h = read(0, 16)?;
+        let p = if h.starts_with(b"ttcf") { n(&h, 12, 4)? } else { 0 };
+        let k = n(&read(p, 12)?, 4, 2)?.min(200);
+        let dir = read(p + 12, k * 16)?;
+        let find = |t: &[u8; 4]| dir.chunks_exact(16).find(|e| e.starts_with(t)).and_then(|e| Some((n(e, 8, 4)?, n(e, 12, 4)?)));
+        let mut f = TrueType { b: vec![], tabs: HashMap::default(), upem: 1000., long: false, count: 0, nhm: 0, cmaps: vec![], names: HashMap::default(), far: 0 };
+        for t in [b"cmap", b"head", b"hhea", b"maxp", b"hmtx", b"loca"] {
+            let Some((o, l)) = find(t) else { continue };
+            f.tabs.insert(*t, (f.b.len(), l));
+            f.b.extend(read(o, l)?);
+        }
+        if let Some((o, l)) = find(b"CFF ") {
+            f.upem = (f.u16(f.tab(b"head")?.0 + 18) as f64).max(1.);
+            f.index();
+            return Some((f, Some(read(o, l)?)));
+        }
+        let (o, l) = find(b"glyf")?;
+        let from = f.b.len();
+        // Memoria a cero, que el sistema no reparte hasta que se escribe en ella.
+        let mut b = vec![0; from + l];
+        b[..from].copy_from_slice(&f.b);
+        f.b = b;
+        f.tabs.insert(*b"glyf", (from, l));
+        f.far = o;
+        Some((f.ready()?, None))
+    }
+    /// Lee el contorno de un glifo de una fuente abierta con `sparse`, y los que lo componen.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn fetch(&mut self, g: usize, read: &mut dyn FnMut(u64, &mut [u8]) -> bool, depth: u32) {
+        let (Some((from, l)), Some((a, b))) = (self.tab(b"glyf"), self.span(g)) else { return };
+        if b <= a || b > l || depth > 6 || !read((self.far + a) as u64, &mut self.b[from + a..from + b]) {
+            return;
+        }
+        let mut q = from + a + 10;
+        if self.i16(from + a) >= 0. {
+            return;
+        }
+        while q < from + b {
+            let (fl, g) = (self.u16(q), self.u16(q + 2));
+            self.fetch(g, read, depth + 1);
+            q += 4 + if fl & 1 != 0 { 4 } else { 2 } + if fl & 8 != 0 { 2 } else if fl & 0x40 != 0 { 4 } else if fl & 0x80 != 0 { 8 } else { 0 };
+            if fl & 0x20 == 0 {
+                break;
+            }
+        }
+    }
+    /// Dónde están los datos de un glifo dentro de `glyf`.
+    fn span(&self, g: usize) -> Option<(usize, usize)> {
+        let (loca, _) = self.tab(b"loca")?;
+        (g < self.count).then(|| if self.long {
+            (self.u32(loca + g * 4), self.u32(loca + g * 4 + 4))
+        } else {
+            (self.u16(loca + g * 2) * 2, self.u16(loca + g * 2 + 2) * 2)
+        })
+    }
+    fn index(&mut self) {
+        let Some((c, _)) = self.tab(b"cmap") else { return };
+        for i in 0..self.u16(c + 2).min(64) {
+            let e = c + 4 + i * 8;
+            self.cmaps.push((self.u16(e) as u16, self.u16(e + 2) as u16, c + self.u32(e + 4)));
+        }
+        self.nhm = self.tab(b"hhea").map_or(0, |(h, _)| self.u16(h + 34));
+    }
+    fn ready(mut self) -> Option<TrueType> {
+        let f = &mut self;
         let (h, _) = f.tab(b"head")?;
         f.tab(b"glyf")?;
         let (_, ll) = f.tab(b"loca")?;
@@ -71,15 +145,9 @@ impl TrueType {
         if bad * 2 > f.count {
             return None;
         }
-        f.nhm = f.tab(b"hhea").map_or(0, |(h, _)| f.u16(h + 34));
-        if let Some((c, _)) = f.tab(b"cmap") {
-            for i in 0..f.u16(c + 2).min(64) {
-                let e = c + 4 + i * 8;
-                f.cmaps.push((f.u16(e) as u16, f.u16(e + 2) as u16, c + f.u32(e + 4)));
-            }
-        }
+        f.index();
         f.post();
-        Some(f)
+        Some(self)
     }
     fn post(&mut self) {
         let Some((p, l)) = self.tab(b"post") else { return };
@@ -194,16 +262,11 @@ impl TrueType {
     }
     /// `left`: piezas que quedan. Pocos niveles bastan para que se multipliquen sin fin.
     fn outline(&self, g: usize, m: [f64; 6], o: &mut Path, depth: u32, left: &mut u32) {
-        let (Some((loca, _)), Some((glyf, gl))) = (self.tab(b"loca"), self.tab(b"glyf")) else { return };
-        if g >= self.count || depth > 6 || *left == 0 {
+        let (Some((a, b)), Some((glyf, gl))) = (self.span(g), self.tab(b"glyf")) else { return };
+        if depth > 6 || *left == 0 {
             return;
         }
         *left -= 1;
-        let (a, b) = if self.long {
-            (self.u32(loca + g * 4), self.u32(loca + g * 4 + 4))
-        } else {
-            (self.u16(loca + g * 2) * 2, self.u16(loca + g * 2 + 2) * 2)
-        };
         // Hay subconjuntos con la tabla desordenada: basta con el inicio.
         if b == a || a + 10 > gl {
             return;

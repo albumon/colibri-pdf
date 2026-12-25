@@ -25,6 +25,21 @@ impl Mat {
         let m = &self.0;
         (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
     }
+    /// Un contorno de letra, transformado.
+    pub fn path(&self, p: Path) -> Path {
+        p.into_iter()
+            .map(|s| match s {
+                Seg::M(x, y) => { let p = self.pt(x, y); Seg::M(p.0, p.1) }
+                Seg::L(x, y) => { let p = self.pt(x, y); Seg::L(p.0, p.1) }
+                Seg::C(a, b, c, d, e, f) => {
+                    let (p, q, r) = (self.pt(a, b), self.pt(c, d), self.pt(e, f));
+                    Seg::C(p.0, p.1, q.0, q.1, r.0, r.1)
+                }
+                // Los contornos de letra no llevan rectángulos.
+                Seg::Z | Seg::R(..) => Seg::Z,
+            })
+            .collect()
+    }
     pub fn det(&self) -> f64 {
         self.0[0] * self.0[3] - self.0[1] * self.0[2]
     }
