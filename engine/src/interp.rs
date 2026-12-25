@@ -9,6 +9,7 @@ use crate::raster::{self, IRect, Mat, Path, Raster, Seg, Sink, Stroke};
 use crate::shade::{self, night};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Layer {
     pub r: IRect,
@@ -337,7 +338,9 @@ pub struct Caches {
     inline: RefCell<HashMap<*const Dict, (Rc<Dict>, Rc<Font>)>>,
     glyphs: RefCell<HashMap<GKey, Rc<GlyphBm>>>,
     gbytes: Cell<usize>,
-    images: RefCell<Vec<((u32, i32), Rc<Img>)>>,
+    images: RefCell<Vec<((u32, i32), Arc<Img>)>>,
+    /// Imágenes en común con otros hilos que pintan la misma página.
+    pub pool: Option<Arc<Pool>>,
     host: RefCell<HashMap<(char, u32), Option<Rc<Img>>>>,
     content: RefCell<Option<(usize, Rc<Vec<u8>>)>>,
     next_id: Cell<u32>,
@@ -352,6 +355,24 @@ pub struct Caches {
     pub host_fn: Cell<Option<HostGlyph>>,
 }
 const IMG_CACHE: usize = 96 << 20;
+/// Imágenes ya descodificadas que se reparten varios hilos: la primera vez la prepara uno y los
+/// demás la esperan.
+#[derive(Default)]
+pub struct Pool(Mutex<HashMap<(u32, i32), Slot>>);
+type Slot = Arc<OnceLock<Option<Arc<Img>>>>;
+impl Pool {
+    fn get(&self, key: (u32, i32), load: impl FnOnce() -> Option<Img>) -> Option<Arc<Img>> {
+        let slot = {
+            let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let held: usize = m.values().filter_map(|s| s.get()?.as_ref()).map(|i| i.px.len() * 4).sum();
+            if held > IMG_CACHE {
+                m.clear();
+            }
+            m.entry(key).or_default().clone()
+        };
+        slot.get_or_init(|| load().map(Arc::new)).clone()
+    }
+}
 
 /// Carácter extraído, en puntos de página ya rotada (origen arriba a la izquierda).
 pub struct TextChar {
@@ -1752,8 +1773,12 @@ impl<'a> Render<'a> {
             c.push(e.clone());
             e.1
         } else {
-            let Some(i) = image::load(self.doc, s, res, scale, flat) else { return };
-            let i = Rc::new(i);
+            let load = || image::load(self.doc, s, res, scale, flat);
+            let i = match &self.c.pool {
+                Some(p) if s.id.0 > 0 => p.get(key, load),
+                _ => load().map(Arc::new),
+            };
+            let Some(i) = i else { return };
             if s.id.0 > 0 {
                 let mut c = self.c.images.borrow_mut();
                 c.push((key, i.clone()));
