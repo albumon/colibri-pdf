@@ -615,7 +615,9 @@ pub fn stroke(rs: &mut Raster, p: &[Seg], m: &Mat, st: &Stroke) -> f64 {
     let one = rs.pixel;
     let slim = st.width * sc.min(m.0[0].hypot(m.0[1])).min(m.0[2].hypot(m.0[3])) < one;
     let fat = if !slim || st.width == 0. { 1. } else { plump(p, m, one, &rs.unseen) };
-    let px = |w: f64| if w < one { w + (one - w) * fat } else { w };
+    // En proporción: si se sumara, un pelo de una centésima de píxel que ya casi no hay que engordar
+    // acabaría con varias veces su tinta.
+    let px = |w: f64| if w < one && w > 0. { w * (one / w).powf(fat) } else { w.max(one * fat) };
     // Los guiones se miden siempre en espacio de usuario, aunque el grosor vaya en píxeles.
     let mut thin = None;
     {
