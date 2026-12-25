@@ -38,13 +38,69 @@ pub enum Mark {
     /// solo texto antes de cerrar el objeto de texto. Al final, los bytes del texto y lo que suman
     /// sus ajustes, en milésimas.
     Show([f64; 6], bool, [f64; 2]),
+    /// Tandas de lo anterior, para no mirarlo de uno en uno. De rellenos, con los colores de en medio:
+    /// solo su caja.
+    Fills([f64; 4]),
+    /// De subtrazados seguidos: su caja y su longitud.
+    Subs([f64; 4], f64),
+    /// De renglones, cada uno en su objeto de texto y todos con el tipo de letra que ya está puesto.
+    Shows(Lines),
+}
+/// Lo que abarca una tanda de renglones, en espacio de usuario y sin contar el tipo de letra.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lines {
+    /// Caja de los puntos donde empiezan.
+    pub b: [f64; 4],
+    /// El cuerpo más grande.
+    pub em: f64,
+    /// Lo más que pueden medir a lo largo, por anchura de letra, por ajustes y por espaciado.
+    pub run: [f64; 3],
+    /// Alguno va inclinado.
+    pub turned: bool,
+    /// Los cuerpos van en estas medidas; si no, falta multiplicar por el que esté puesto.
+    pub sized: bool,
+}
+struct Entry {
+    from: usize,
+    to: usize,
+    /// Marca que toca tras saltarse esta.
+    next: usize,
+    m: Mark,
 }
 #[derive(Default)]
 struct Chunk {
     t: Vec<u64>,
     rest: Vec<u8>,
-    /// Primer elemento de cada marca y primero de después, por orden.
-    marks: Vec<(usize, usize, Mark)>,
+    /// Por orden; una tanda va delante de lo que lleva dentro.
+    marks: Vec<Entry>,
+}
+fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+const NOWHERE: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+/// Marcas por tanda: menos de las primeras no compensan.
+const GROUP: (usize, usize) = (4, 64);
+/// Cuánto cambia el color de relleno una serie de órdenes: nada, los valores o todo.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Tint {
+    Same,
+    Values,
+    All,
+}
+/// Tanda en curso. `all` abarca todo lo añadido; `good`, hasta el último sitio donde se puede cortar.
+struct Group<T> {
+    from: usize,
+    end: usize,
+    all: (usize, T),
+    good: (usize, usize, T),
+}
+impl<T: Copy> Group<T> {
+    fn new(from: usize, end: usize, t: T) -> Self {
+        Group { from, end, all: (1, t), good: (0, from, t) }
+    }
+    fn add(&mut self, end: usize, t: T) {
+        (self.end, self.all) = (end, (self.all.0 + 1, t));
+    }
 }
 struct Sub {
     at: usize,
@@ -85,7 +141,7 @@ struct Split {
     /// Subtrazado en curso, si se entiende entero.
     sub: Option<Sub>,
     /// Los ya cerrados del trazado en curso: solo se anuncian si son muchos.
-    subs: Vec<(usize, usize, Mark)>,
+    subs: Vec<(usize, usize, [f64; 4], f64)>,
     many: bool,
     /// Renglón en curso: dónde empieza, cómo se coloca y si ya se ha mostrado el texto.
     show: Option<(usize, [f64; 6], bool, Option<[f64; 2]>)>,
@@ -93,16 +149,116 @@ struct Split {
     size: [f64; 2],
     /// Dentro de un objeto de texto.
     text: bool,
+    /// Tandas en curso y las ya cerradas.
+    fills: Option<(Group<[f64; 4]>, Tint)>,
+    lines: Option<(Group<Lines>, u64)>,
+    run: Option<Group<([f64; 4], f64)>>,
+    groups: Vec<Entry>,
+    /// Desde dónde solo hay órdenes de color, y qué cambian la primera y todas.
+    tint: (usize, Tint),
+    /// Objeto de texto en curso: dónde empieza, su letra y cuerpo, y dónde acaba lo que se entiende.
+    block: Option<(usize, Option<(u64, f64)>, usize)>,
 }
 impl Split {
     fn new(first: bool) -> Split {
         let out = Chunk { t: Vec::with_capacity(TOKENS), ..Default::default() };
-        Split { out, names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, sub: None, subs: vec![], many: false, show: None, size: [0.; 2], text: false }
+        Split { out, names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, sub: None, subs: vec![], many: false, show: None, size: [0.; 2], text: false, fills: None, lines: None, run: None, groups: vec![], tint: (0, Tint::Same), block: None }
+    }
+    fn mark(&mut self, from: usize, to: usize, m: Mark) {
+        self.out.marks.push(Entry { from, to, next: 0, m });
+    }
+    fn group<T>(&mut self, g: Option<Group<T>>, m: impl Fn(T) -> Mark) {
+        if let Some(g) = g.filter(|g| g.good.0 >= GROUP.0) {
+            self.groups.push(Entry { from: g.from, to: g.good.1, next: 0, m: m(g.good.2) });
+        }
+    }
+    /// Añade a su tanda un relleno, que empieza donde sus colores.
+    fn add_fill(&mut self, end: usize, b: [f64; 4]) {
+        let (from, tint) = self.tint;
+        if let Some((g, seen)) = self.fills.as_mut().filter(|g| g.0.end == from && g.0.good.0 < GROUP.1) {
+            // Se puede cortar aquí si lo que viene deja el color igual que si se hubiera leído todo.
+            if tint == Tint::All || *seen == Tint::Same || (tint, *seen) == (Tint::Values, Tint::Values) {
+                g.good = (g.all.0, from, g.all.1);
+            }
+            g.add(end, join(g.all.1, b));
+            if tint > *seen {
+                *seen = tint;
+            }
+            return;
+        }
+        let g = self.fills.replace((Group::new(from, end, b), tint));
+        self.group(g.map(|g| g.0), Mark::Fills);
+    }
+    fn add_sub(&mut self, at: usize, end: usize, b: [f64; 4], len: f64) {
+        self.mark(at, end, Mark::Sub(b, len));
+        if let Some(g) = self.run.as_mut().filter(|g| g.end == at && g.all.0 < GROUP.1) {
+            g.add(end, (join(g.all.1.0, b), g.all.1.1 + len));
+            g.good = (g.all.0, end, g.all.1);
+            return;
+        }
+        let g = self.run.replace(Group::new(at, end, (b, len)));
+        self.group(g, |g| Mark::Subs(g.0, g.1));
+    }
+    /// Añade a su tanda un objeto de texto con un solo renglón.
+    fn add_line(&mut self, from: usize, end: usize, font: Option<(u64, f64)>, m: [f64; 6], n: [f64; 2]) {
+        let (name, size) = font.map_or((0, 1.), |f| (f.0, f.1.abs()));
+        let far = |x: f64, y: f64| (x * x + y * y).sqrt() * size;
+        let (u, v) = (far(m[0], m[1]), far(m[2], m[3]));
+        let l = Lines { b: [m[4], m[5], m[4], m[5]], em: u.max(v), run: [n[0] * u, n[1] / 1000. * u, n[0] * u / size.max(1e-300)], turned: m[1] != 0., sized: font.is_some() };
+        if let Some((g, _)) = self.lines.as_mut().filter(|g| g.0.end == from && g.1 == name) {
+            // Con la letra puesta por el anterior y vuelta a poner por el que venga después.
+            if g.all.0 == 0 {
+                g.from = from;
+            }
+            g.good = (g.all.0, from, g.all.1);
+            if g.good.0 < GROUP.1 {
+                let (o, r) = (g.all.1, l.run);
+                g.add(end, Lines { b: join(o.b, l.b), em: o.em.max(l.em), run: [o.run[0].max(r[0]), o.run[1].max(r[1]), o.run[2].max(r[2])], turned: o.turned || l.turned, ..o });
+                return;
+            }
+            let g = self.lines.replace((Group::new(from, end, l), name));
+            return self.group(g.map(|g| g.0), Mark::Shows);
+        }
+        let mut new = Group::new(from, end, l);
+        if font.is_some() {
+            // El primero se lee siempre: es quien pone la letra.
+            let none = Lines { b: NOWHERE, em: 0., run: [0.; 3], turned: false, ..l };
+            (new.all, new.good) = ((0, none), (0, from, none));
+        }
+        let g = self.lines.replace((new, name));
+        self.group(g.map(|g| g.0), Mark::Shows);
     }
     /// Cierra el trozo y empieza otro; lo que estuviera a medias queda sin marca.
     fn take(&mut self) -> Chunk {
         let next = Split::new(self.clean && self.fill.is_none());
-        std::mem::replace(self, next).out
+        let mut old = std::mem::replace(self, next);
+        let g = (old.fills.take().map(|g| g.0), old.run.take(), old.lines.take().map(|g| g.0));
+        old.group(g.0, Mark::Fills);
+        old.group(g.1, |g| Mark::Subs(g.0, g.1));
+        old.group(g.2, Mark::Shows);
+        // Se juntan con las sueltas por orden; en caso de empate, delante.
+        let mut out = old.out;
+        if !old.groups.is_empty() {
+            old.groups.sort_by_key(|g| g.from);
+            let one = std::mem::take(&mut out.marks);
+            let mut g = old.groups.into_iter().peekable();
+            out.marks.reserve(one.len() + g.len());
+            for m in one {
+                while let Some(g) = g.next_if(|g| g.from <= m.from) {
+                    out.marks.push(g);
+                }
+                out.marks.push(m);
+            }
+            out.marks.extend(g);
+        }
+        for i in 0..out.marks.len() {
+            let (to, mut j) = (out.marks[i].to, i + 1);
+            while out.marks.get(j).is_some_and(|m| m.from < to) {
+                j += 1;
+            }
+            out.marks[i].next = j;
+        }
+        out
     }
     /// Añade `o`, que en el texto es `raw`. Devuelve false con una imagen en línea.
     fn push(&mut self, o: &Obj, raw: &[u8]) -> bool {
@@ -161,21 +317,31 @@ impl Split {
         let a: &[u64; N] = self.out.t[self.arg..].try_into().ok()?;
         let mut o = [0.; N];
         for (o, v) in o.iter_mut().zip(a) {
-            *o = match v >> 48 {
-                INT => (((v << 16) as i64) >> 16) as f64,
-                OP | REST | STR => return None,
-                _ => f64::from_bits(*v),
-            };
+            *o = self.num(*v)?;
         }
-        o.iter().all(|v| v.is_finite()).then_some(o)
+        Some(o)
+    }
+    #[inline]
+    fn num(&self, v: u64) -> Option<f64> {
+        let v = match v >> 48 {
+            INT => (((v << 16) as i64) >> 16) as f64,
+            OP | REST | STR => return None,
+            _ => f64::from_bits(v),
+        };
+        v.is_finite().then_some(v)
     }
     /// Acaba el subtrazado en curso, que llega hasta el elemento `end`.
     fn cut(&mut self, end: usize) {
         let Some(s) = self.sub.take().filter(|s| s.closed) else { return };
-        self.subs.push((s.at, end, Mark::Sub(s.b, s.len)));
-        if self.subs.len() > MANY || self.many {
+        if self.many {
+            return self.add_sub(s.at, end, s.b, s.len);
+        }
+        self.subs.push((s.at, end, s.b, s.len));
+        if self.subs.len() > MANY {
             (self.many, self.fill) = (true, None);
-            self.out.marks.append(&mut self.subs);
+            for s in std::mem::take(&mut self.subs) {
+                self.add_sub(s.0, s.1, s.2, s.3);
+            }
         }
     }
     /// Sigue los subtrazados. `p`: los puntos de la orden, si es de trazado y se entiende.
@@ -253,7 +419,8 @@ impl Split {
             }
             b"f" | b"F" | b"f*" => {
                 if let (Some((at, b)), true) = (self.fill.take(), none) {
-                    self.out.marks.push((at, end + 1, Mark::Fill(b)));
+                    self.mark(at, end + 1, Mark::Fill(b));
+                    self.add_fill(end + 1, b);
                 }
                 self.clean = true;
             }
@@ -262,7 +429,34 @@ impl Split {
             b"W" | b"W*" => (self.fill, self.clean) = (None, false),
             _ => self.fill = None,
         }
+        // Colores entre rellenos.
+        match op {
+            b"m" | b"l" | b"v" | b"y" | b"re" | b"c" | b"h" => {}
+            b"rg" | b"g" | b"k" | b"cs" | b"sc" | b"scn" => {
+                let t = if op[0] == b's' { Tint::Values } else { Tint::All };
+                if self.tint.1 == Tint::Same {
+                    self.tint.1 = t;
+                } else if t > self.tint.1 {
+                    // Mezcla rara: que no se una a nada.
+                    self.tint = (end + 1, Tint::Same);
+                }
+            }
+            _ => self.tint = (end + 1, Tint::Same),
+        }
         // Renglones.
+        match op {
+            b"BT" => self.block = none.then_some((end, None, end + 1)),
+            b"Tf" => {
+                self.block = match (self.block, &self.out.t[self.arg..]) {
+                    (Some((at, None, to)), &[f, _]) if to == self.arg && f >> 48 == REST => {
+                        let size = self.num(self.out.t[self.arg + 1]);
+                        size.map(|s| (at, Some((f, s)), end + 1))
+                    }
+                    _ => None,
+                }
+            }
+            _ => {}
+        }
         self.text = self.text && op != b"ET" || op == b"BT";
         self.show = match op {
             b"Tm" if self.text => self.nums::<6>().map(|m| (self.arg, m, false, None)),
@@ -270,7 +464,10 @@ impl Split {
             b"Tj" | b"TJ" if end == self.arg + 1 => self.show.filter(|s| s.3.is_none()).map(|s| (s.0, s.1, s.2, Some(self.size))),
             b"ET" => {
                 if let (Some((at, m, rel, Some(n))), true) = (self.show, none) {
-                    self.out.marks.push((at, end, Mark::Show(m, rel, n)));
+                    self.mark(at, end, Mark::Show(m, rel, n));
+                    if let Some((from, font, _)) = self.block.filter(|b| b.2 == at) {
+                        self.add_line(from, end + 1, font, m, n);
+                    }
                 }
                 None
             }
@@ -559,15 +756,17 @@ impl Reader {
             return None;
         }
         let c = &self.cur.as_ref()?.marks;
-        let m = c[self.mk].2;
+        let m = c[self.mk].m;
         self.mk += 1;
-        self.at = c.get(self.mk).map_or(usize::MAX, |m| m.0);
+        self.at = c.get(self.mk).map_or(usize::MAX, |m| m.from);
         Some(m)
     }
     /// Se salta entero lo que anunciaba la última marca.
     pub fn skip(&mut self) {
         if let Some(c) = &self.cur {
-            self.k = c.marks[self.mk - 1].1;
+            let m = &c.marks[self.mk - 1];
+            (self.k, self.mk) = (m.to, m.next);
+            self.at = c.marks.get(self.mk).map_or(usize::MAX, |m| m.from);
         }
     }
     #[inline]
@@ -629,7 +828,7 @@ impl Reader {
             }
             if let Some(c) = s.live.get(self.i - s.first) {
                 (self.k, self.mk) = (0, 0);
-                self.at = c.0.marks.first().map_or(usize::MAX, |m| m.0);
+                self.at = c.0.marks.first().map_or(usize::MAX, |m| m.from);
                 self.cur = Some(c.0.clone());
                 return true;
             }
@@ -710,16 +909,22 @@ mod tests {
     }
     #[test]
     fn marcas() {
-        let marks = |t: &str| {
+        let all = |t: &str| {
             let (p, mut rs) = Pipe::new(1);
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             tx.send(t.as_bytes().to_vec()).unwrap();
             drop(tx);
             p.split(rx);
             let (r, mut memo) = (&mut rs[0], Memo::default());
-            std::iter::from_fn(|| r.obj(&mut memo).map(|_| r.mark())).flatten().collect::<Vec<_>>()
+            let mut got = vec![];
+            while r.obj(&mut memo).is_some() {
+                got.extend(std::iter::from_fn(|| r.mark()));
+            }
+            got
         };
         let fill = |b| Mark::Fill(b);
+        // Las sueltas, sin las tandas que las reúnen.
+        let marks = |t: &str| all(t).into_iter().filter(|m| !matches!(m, Mark::Fills(_) | Mark::Subs(..) | Mark::Shows(_))).collect::<Vec<_>>();
         // Los subtrazados, solo si son muchos; y el que no se cierra, no.
         let many = |n: usize, end: &str| marks(&format!("0 g 5 5 m 6 6 l {} {end}", "0 0 m 3 0 l 3 4 l h ".repeat(n)));
         assert_eq!(many(12, "S"), [Mark::Sub([0., 0., 3., 4.], 12.); 12]);
@@ -731,5 +936,14 @@ mod tests {
         for t in ["W 0 0 1 1 re f", "1 1 l 0 0 m 1 1 l f", "0 0 1 1 re S", "0 0 1 1 re W n", "BT 1 2 Td (a) Tj (b) Tj ET", "1 2 Td (a) Tj ET", "0 0 1 1 re 2 w f"] {
             assert_eq!(marks(&format!("0 g {t}")), [], "{t}");
         }
+        // Tandas: la caja de todos, siempre que entre ellos no haya más que colores.
+        let packs = |t: &str| all(&format!("1 j {t}")).into_iter().filter(|m| matches!(m, Mark::Fills(_) | Mark::Subs(..) | Mark::Shows(_))).collect::<Vec<_>>();
+        let fills = |sep: &str| (0..64).map(|i| format!("{sep}{i} 2 3 4 re f ")).collect::<String>();
+        // El último se lee siempre: es quien deja puesto el color.
+        assert_eq!(packs(&fills("0 g ")), [Mark::Fills([0., 2., 65., 6.])]);
+        assert!(packs(&fills("2 w ")).is_empty() && packs(&fills("q ")).is_empty() && packs("0 0 1 1 re f").is_empty());
+        let text = |tf: &str| (0..64).map(|i| format!("BT {tf} 1 0 0 1 5 {i} Tm (ab) Tj ET ")).collect::<String>();
+        assert!(matches!(packs(&text("/F 2 Tf"))[..], [Mark::Shows(Lines { b: [5., _, 5., 62.], turned: false, .. })]));
+        assert!(packs(&text("/F 2 Tf 1 Ts")).is_empty());
     }
 }

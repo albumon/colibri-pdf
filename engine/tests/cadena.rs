@@ -14,7 +14,7 @@ fn content() -> String {
     for i in 0..60_000 {
         let (x, y, w, h) = (r(400), r(400), r(30) + 1, r(30) + 1);
         t += &format!("{}.{} 0.{} .5 rg ", 0, r(9), r(9));
-        t += &match r(15) {
+        t += &match r(19) {
             0 => format!("q {x} {y} {w} {h} re W n 0 0 m 400 0 l 0 400 l f Q "),
             1 => format!("q {x} {y} {w} {h} re W {x} 0 m 400 {y} l 0 400 l f 0 0 400 400 re f Q "),
             2 => format!("q 1 0 .2 1 {x} {y} cm 0 0 {w} {h} re f* Q "),
@@ -35,6 +35,25 @@ fn content() -> String {
                 }
                 p + if k == 11 { "S Q " } else { "f* Q " }
             }
+            // Tandas: rellenos y renglones seguidos, que se saltan de una vez.
+            k @ (14 | 15) if i % 8 == 0 => (0..70)
+                .map(|j| {
+                    let color = if k == 14 { format!(".{} .5 .{} rg ", r(10), r(10)) } else if j == 0 { "/DeviceGray cs ".into() } else { format!(".{} sc ", r(10)) };
+                    match r(3) {
+                        0 => format!("{color}{} {} {w} {h} re f ", x + j % 9 * 3, y + j / 9 * 3),
+                        1 => format!("{color}{} {} m {w} 9 -{h} -5 7 {h} c h f* ", x + j % 9 * 3, y + j / 9 * 3),
+                        _ => format!("{} {} m {x} {y} l +{h}. .5 l f ", x + j % 9 * 3, y + j / 9 * 3),
+                    }
+                })
+                .collect(),
+            k @ (16 | 17) if i % 8 == 0 => (0..70)
+                .map(|j| {
+                    let (a, b) = (x + j % 9 * 4, y + j / 9 * 5);
+                    let font = if k == 16 { format!("/F {} Tf ", r(6) + 1) } else { String::new() };
+                    let turn = ["1 0 0 1", ".8 .6 -.6 .8", "0 .5 -.5 0"][r(3) as usize];
+                    format!("BT {font}{turn} {a} {b} Tm (r{j}) Tj ET ")
+                })
+                .collect(),
             13 => format!("BT /F .4 Tf .9 .3 -.3 .9 {x} {y} Tm (renglon diminuto e inclinado) Tj ET "),
             _ => format!("{x} {y} m {} {y} l {x} {} l f ", x + w, y + h),
         };

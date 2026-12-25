@@ -4,7 +4,7 @@ use crate::doc::{norm, Doc};
 use crate::font::{Char, Font, Glyph};
 use crate::image::{self, bilinear, mix, mul, pack, Img};
 use crate::obj::*;
-use crate::pipe::{Mark, Memo, Reader};
+use crate::pipe::{Lines, Mark, Memo, Reader};
 use crate::raster::{self, IRect, Mat, Path, Raster, Seg, Sink, Stroke};
 use crate::shade::{self, night};
 use std::cell::{Cell, RefCell};
@@ -992,6 +992,20 @@ impl<'a> Render<'a> {
         }
         let (y, r) = (m.0[5], g.clip);
         y + ext < r.y0 as f64 || y - ext > r.y1 as f64
+    }
+    /// Lo mismo con una tanda de renglones que usan el tipo de letra puesto.
+    fn beyond_lines(&self, n: &Lines) -> bool {
+        let g = &self.gs;
+        let Some(f) = g.font.as_ref().filter(|f| g.mode < 4 && g.rise == 0. && !f.vertical && f.type3.is_none()) else { return false };
+        let m = &g.ctm.0;
+        let k = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]).sqrt();
+        let size = if n.sized { 1. } else { g.size.abs() };
+        let mut ext = n.em * size * g.tz.abs().max(1.) * 2.5;
+        if n.turned || m[1] != 0. {
+            ext += ((n.run[0] * f.widest() + n.run[1]) * size + n.run[2] * (g.tc.abs() + g.tw.abs())) * g.tz.abs();
+        }
+        let (b, r, ext) = (g.ctm.bbox(n.b), g.clip, ext * k);
+        b[3] + ext < r.y0 as f64 || b[1] - ext > r.y1 as f64
     }
     fn fill(&mut self, p: &[Seg], m: &Mat, evenodd: bool) {
         if self.gs.clip.empty() {
@@ -2372,9 +2386,9 @@ impl<'a> Render<'a> {
         loop {
             // Lo que se sabe de antemano que cae fuera del recorte se salta sin leerlo.
             if let Ops::Pipe(r, _) = &mut l {
-                if let Some(k) = r.mark() {
+                while let Some(k) = r.mark() {
                     let out = st.is_empty() && match k {
-                        Mark::Sub(b, len) => {
+                        Mark::Sub(b, len) | Mark::Subs(b, len) => {
                             let reach = *reach.get_or_insert_with(|| self.reach());
                             let out = self.beyond(b, reach);
                             if out {
@@ -2386,7 +2400,8 @@ impl<'a> Render<'a> {
                             }
                             out
                         }
-                        Mark::Fill(b) => path.is_empty() && self.beyond(b, 0.),
+                        Mark::Fill(b) | Mark::Fills(b) => path.is_empty() && self.beyond(b, 0.),
+                        Mark::Shows(n) => self.text.is_none() && self.beyond_lines(&n),
                         Mark::Show(m, rel, n) => self.text.is_none() && self.beyond_line(&if rel { Mat(m).then(&tlm) } else { Mat(m) }, n),
                     };
                     if out {
