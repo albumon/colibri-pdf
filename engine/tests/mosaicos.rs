@@ -21,3 +21,21 @@ fn el_mosaico_girado_no_sale_dentado() {
     }
     assert!(worst < 80., "{worst}");
 }
+
+/// Dos mitades que se tocan tapan el fondo del mosaico: por la juntura no se transparenta, caiga donde caiga la
+/// caja de la celda.
+#[test]
+fn las_piezas_que_se_tocan_no_dejan_juntura() {
+    let (s, c) = 25f64.to_radians().sin_cos();
+    for (step, m) in [(3.7, "1 0 0 1 0.3 0.6".to_string()), (17.3, format!("{c} {s} {} {c} 0 0", -s))] {
+        for at in [0., -0.37 * step] {
+            let (half, end) = (at + step / 2., at + step);
+            let pat = format!("/PatternType 1/PaintType 1/TilingType 1/BBox[{at} {at} {end} {end}]/XStep {step}/YStep {step}/Matrix[{m}]");
+            let h = step / 2.;
+            let cell = format!("0 g {at} {at} {step} {step} re f 1 g {at} {at} {h} {step} re f {half} {at} {h} {step} re f");
+            let p = draw(120, 120, "/Pattern cs /P scn 0 0 120 120 re f", "/Pattern<</P 5 0 R>>", &[(&pat, cell.as_bytes())]);
+            let worst = p.iter().map(|q| q[0]).min().unwrap();
+            assert!(worst > 250, "paso {step}, caja en {at}: {worst}");
+        }
+    }
+}
