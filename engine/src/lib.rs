@@ -9,6 +9,7 @@ pub mod doc;
 pub mod enc;
 pub mod filter;
 pub mod font;
+mod hint;
 pub mod icc;
 pub mod image;
 pub mod interp;
