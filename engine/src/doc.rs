@@ -56,7 +56,7 @@ pub struct Doc {
     repaired: Cell<bool>,
     pub hidden_oc: RefCell<Vec<u32>>,
     /// Perfiles de color ya leídos, por objeto.
-    pub profiles: RefCell<HashMap<u32, Rc<Cs>>>,
+    pub profiles: RefCell<HashMap<u32, std::sync::Arc<Cs>>>,
 }
 
 #[derive(Debug, PartialEq)]

@@ -4,12 +4,12 @@ use crate::doc::Doc;
 use crate::image::pack;
 use crate::obj::*;
 use crate::raster::{IRect, Mat};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub type RowFn<'a> = Box<dyn Fn(i32, i32, &mut [u32]) + 'a>;
 
 struct Col {
-    cs: Rc<Cs>,
+    cs: Arc<Cs>,
     f: Option<Func>,
     t: (f64, f64),
     lut: Vec<u32>,

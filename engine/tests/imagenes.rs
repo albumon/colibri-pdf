@@ -33,3 +33,35 @@ fn un_punto_con_mascara_fina() {
         assert_eq!(p[0], if i % 4 < 2 { 0 } else { 255 }, "{} {}", i % 256, i / 256);
     }
 }
+
+/// Un escaneo girado un cuarto de vuelta en la página se ve igual que derecho.
+#[test]
+fn girada_igual_que_derecha() {
+    let d = "/Subtype/Image/Width 90/Height 160/BitsPerComponent 8/ColorSpace/DeviceGray";
+    let px: Vec<u8> = (0..90 * 160).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    // Reducida por áreas y ampliada.
+    for (w, h) in [(50, 100), (120, 200)] {
+        let a = draw(w, h, &format!("q {w} 0 0 {h} 0 0 cm /I Do Q"), "/XObject<</I 5 0 R>>", &[(d, &px)]);
+        let left = draw(h, w, &format!("q 0 {w} -{h} 0 {h} 0 cm /I Do Q"), "/XObject<</I 5 0 R>>", &[(d, &px)]);
+        let right = draw(h, w, &format!("q 0 -{w} {h} 0 0 {w} cm /I Do Q"), "/XObject<</I 5 0 R>>", &[(d, &px)]);
+        for y in 0..h {
+            for x in 0..w {
+                let p = a[(y * w + x) as usize][0];
+                let l = left[((w - 1 - x) * h + y) as usize][0];
+                let r = right[(x * h + h - 1 - y) as usize][0];
+                assert!((p - l).abs() < 3 && (p - r).abs() < 3, "{x} {y}: {p} {l} {r}");
+            }
+        }
+    }
+}
+/// Una foto grande, que se reparte entre hilos, da los mismos colores que a trozos.
+#[test]
+fn grande_igual_que_a_trozos() {
+    let (w, h) = (1000, 800);
+    let px: Vec<u8> = (0..w * h * 3).map(|i: usize| (i * i / 977 + i / 3000) as u8).collect();
+    let d = |h: usize| format!("/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace/DeviceRGB");
+    let whole = draw(500, 400, "q 500 0 0 400 0 0 cm /I Do Q", "/XObject<</I 5 0 R>>", &[(&d(h), &px)]);
+    let (a, b) = px.split_at(w * 3 * h / 2);
+    let parts = draw(500, 400, "q 500 0 0 200 0 200 cm /I Do Q q 500 0 0 200 0 0 cm /J Do Q", "/XObject<</I 5 0 R/J 6 0 R>>", &[(&d(h / 2), a), (&d(h / 2), b)]);
+    assert!(whole == parts);
+}

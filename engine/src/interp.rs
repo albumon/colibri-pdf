@@ -157,7 +157,7 @@ fn mul8(a: u8, b: u8) -> u8 {
 
 #[derive(Clone)]
 struct Paint {
-    cs: Rc<Cs>,
+    cs: Arc<Cs>,
     rgb: [u8; 3],
     pat: Option<(Obj, u32)>,
 }
@@ -716,7 +716,7 @@ fn is_rect(p: &[Seg], m: &Mat) -> Option<[f64; 4]> {
 impl<'a> Render<'a> {
     fn new(doc: &'a Doc, c: &'a Caches, r: IRect, bg: u32, base: Mat, night_: bool) -> Self {
         let k = if night_ { night([0; 3]) } else { [0; 3] };
-        let black = Paint { cs: Rc::new(Cs::Gray), rgb: k, pat: None };
+        let black = Paint { cs: Arc::new(Cs::Gray), rgb: k, pat: None };
         Render {
             doc,
             c,
@@ -1248,7 +1248,7 @@ impl<'a> Render<'a> {
         let res = self.doc.get(d, "Resources").dict().cloned();
         let content = self.doc.data(s);
         let k = if self.night { night([0; 3]) } else { [0; 3] };
-        let p = Paint { cs: Rc::new(Cs::Gray), rgb: if colored { k } else { rgb }, pat: None };
+        let p = Paint { cs: Arc::new(Cs::Gray), rgb: if colored { k } else { rgb }, pat: None };
         let setup = |g: &mut Gs| {
             g.fill = p.clone();
             g.stroke = p.clone();
@@ -1718,7 +1718,7 @@ impl<'a> Render<'a> {
         let prev = std::mem::replace(&mut self.layer, Layer::new(r, 0));
         let cov = std::mem::replace(&mut self.cov, vec![0; r.w() + 1]);
         let nt = std::mem::replace(&mut self.night, false);
-        let k = Paint { cs: Rc::new(Cs::Gray), rgb: [0; 3], pat: None };
+        let k = Paint { cs: Arc::new(Cs::Gray), rgb: [0; 3], pat: None };
         self.gs.mask = None;
         self.gs.smask = None;
         self.gs.fa = 1.;
@@ -1844,50 +1844,74 @@ impl<'a> Render<'a> {
         // Sin giro, la reducción es exacta: cada píxel promedia la zona de la imagen que le toca en
         // su sitio de verdad, sin el ajuste a píxeles enteros.
         let flat = q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9;
-        let area = (two && !hard && flat).then(|| ctm.inv()).flatten().map(|inv| {
-            let q = inv.then(&Mat([iw, 0., 0., -ih, 0., ih]));
-            let cols = image::Area::new(clip.w(), img.w, |i| (q.pt((clip.x0 + i as i32) as f64, 0.).0, q.pt((clip.x0 + i as i32 + 1) as f64, 0.).0));
-            let rows = image::Area::new(clip.h(), img.h, |i| (q.pt(0., (clip.y0 + i as i32) as f64).1, q.pt(0., (clip.y0 + i as i32 + 1) as f64).1));
+        // Girada un cuarto de vuelta es lo mismo sobre la imagen traspuesta, pero ajustada a píxeles
+        // enteros: suele ser un escaneo a página completa.
+        let turned = !hard && !flat && q.0[0].abs() < 1e-9 && q.0[3].abs() < 1e-9;
+        let swap = |q: Mat| if turned { Mat([q.0[1], 0., 0., q.0[2], q.0[5], q.0[4]]) } else { q };
+        let (pw, ph) = if turned { (img.h, img.w) } else { (img.w, img.h) };
+        let flat = flat || turned;
+        let area = (two && !hard && flat).then(|| if turned { Some(inv) } else { ctm.inv() }).flatten().map(|inv| {
+            let q = swap(inv.then(&Mat([iw, 0., 0., -ih, 0., ih])));
+            let cols = image::Area::new(clip.w(), pw, |i| (q.pt((clip.x0 + i as i32) as f64, 0.).0, q.pt((clip.x0 + i as i32 + 1) as f64, 0.).0));
+            let rows = image::Area::new(clip.h(), ph, |i| (q.pt(0., (clip.y0 + i as i32) as f64).1, q.pt(0., (clip.y0 + i as i32 + 1) as f64).1));
             let (lo, hi) = cols.span();
-            // La última fila sumada se guarda: una fila puede llegar en varios tramos.
-            (cols, rows, lo, hi, RefCell::new((i32::MIN, vec![0u64; hi.saturating_sub(lo)])))
+            (cols, rows, lo, hi)
         });
-        let sep = (!one && !hard && area.is_none() && q.0[1].abs() < 1e-9 && q.0[2].abs() < 1e-9).then(|| {
+        let sep = (!one && !hard && area.is_none() && flat).then(|| {
+            let q = swap(q);
             let mut t = Vec::with_capacity(clip.w());
             let (mut lo, mut hi) = (usize::MAX, 0);
             for x in clip.x0..clip.x1 {
-                let s = image::tap(q.pt(x as f64 + 0.5, 0.).0, img.w);
+                let s = image::tap(q.pt(x as f64 + 0.5, 0.).0, pw);
                 lo = lo.min(s.0 as usize);
                 hi = hi.max(s.1 as usize + 1);
                 t.push(s);
             }
-            (t, lo.min(hi), hi, RefCell::new(vec![0u32; hi]))
+            let v: Vec<_> = (clip.y0..clip.y1).map(|y| image::tap(q.pt(0., y as f64 + 0.5).1, ph)).collect();
+            (t, v, lo.min(hi), hi)
         });
-        let f = |y: i32, x0: i32, o: &mut [u32]| {
+        // Varias franjas ya son varios hilos.
+        let heavy = clip.w() * clip.h() > 1 << 18 && self.c.pool.is_none();
+        // Las muestras que hacen falta, por filas; si está girada, traspuestas.
+        let side = match (&area, &sep) {
+            (Some((_, rows, lo, hi)), _) => Some((*lo, *hi, rows.span())),
+            (_, Some((_, v, lo, hi))) => Some((*lo, *hi, v.iter().fold((usize::MAX, 0), |a, s| (a.0.min(s.0 as usize), a.1.max(s.1 as usize + 1))))),
+            _ => None,
+        };
+        let crossed = side.filter(|_| turned).map(|(lo, hi, (a, b))| (image::transposed(img, lo..hi, a..b, heavy), a));
+        // Tramo útil de la fila `j`.
+        let strip = |j: usize, lo: usize, hi: usize| match &crossed {
+            Some((px, a)) => &px[(j - a) * (hi - lo)..(j - a + 1) * (hi - lo)],
+            None => &img.px[j * img.w + lo..j * img.w + hi],
+        };
+        // Pinta el tramo de la fila `y` que empieza en `x0`. En `at` y `acc` queda la última fila
+        // sumada, porque una fila puede llegar en varios tramos.
+        let row = |y: i32, x0: i32, o: &mut [u32], (at, acc, mixed): &mut (i32, Vec<u64>, Vec<u32>)| {
             let (mut u, mut v) = q.pt(x0 as f64 + 0.5, y as f64 + 0.5);
             let (du, dv) = (q.0[0], q.0[1]);
-            if let Some((cols, rows, lo, hi, buf)) = &area {
-                let (at, acc) = &mut *buf.borrow_mut();
+            if let Some((cols, rows, lo, hi)) = &area {
                 if *at != y {
                     *at = y;
-                    acc.fill(0);
+                    acc.clear();
+                    acc.resize(hi.saturating_sub(*lo), 0);
                     let (j, w) = rows.get((y - clip.y0) as usize);
                     for (j, w) in (j..).zip(w) {
-                        image::add_row(acc, &img.px[j * img.w + lo..j * img.w + hi], *w);
+                        image::add_row(acc, strip(j, *lo, *hi), *w);
                     }
                 }
                 for (i, p) in o.iter_mut().enumerate() {
                     let (k, w) = cols.get((x0 - clip.x0) as usize + i);
                     *p = image::sum_cols(&acc[k - lo..], w);
                 }
-            } else if let Some((tab, lo, hi, buf)) = &sep {
-                let r = &mut *buf.borrow_mut();
-                let (lo, hi) = (*lo, *hi);
-                let (a, b, t) = image::tap(v, img.h);
-                let (a, b) = (a as usize * img.w, b as usize * img.w);
-                image::mix_rows(&img.px[a + lo..a + hi], &img.px[b + lo..b + hi], t, &mut r[lo..hi]);
+            } else if let Some((tab, taps, lo, hi)) = &sep {
+                if *at != y {
+                    *at = y;
+                    mixed.resize(hi - lo, 0);
+                    let (a, b, t) = taps[(y - clip.y0) as usize];
+                    image::mix_rows(strip(a as usize, *lo, *hi), strip(b as usize, *lo, *hi), t, mixed);
+                }
                 for (p, t) in o.iter_mut().zip(&tab[(x0 - clip.x0) as usize..]) {
-                    *p = mix(r[t.0 as usize], r[t.1 as usize], t.2);
+                    *p = mix(mixed[t.0 as usize - lo], mixed[t.1 as usize - lo], t.2);
                 }
             } else if one {
                 let r = (v.max(0.) as usize).min(img.h - 1) * img.w;
@@ -1921,6 +1945,26 @@ impl<'a> Render<'a> {
             if st {
                 o.iter_mut().for_each(|p| *p = mul(col, *p >> 24));
             }
+        };
+        // Una imagen grande se calcula entera por adelantado, entre todos los hilos.
+        let whole = (heavy && cfg!(not(target_arch = "wasm32"))).then(|| {
+            const TALL: usize = 16;
+            let mut px = vec![0u32; clip.w() * clip.h()];
+            crate::par::each(px.chunks_mut(clip.w() * TALL), true, |i, o| {
+                let mut t = (i32::MIN, vec![], vec![]);
+                for (k, o) in o.chunks_exact_mut(clip.w()).enumerate() {
+                    row(clip.y0 + (i * TALL + k) as i32, clip.x0, o, &mut t);
+                }
+            });
+            px
+        });
+        let last = RefCell::new((i32::MIN, vec![], vec![]));
+        let f = |y: i32, x0: i32, o: &mut [u32]| match &whole {
+            Some(px) => {
+                let i = (y - clip.y0) as usize * clip.w() + (x0 - clip.x0) as usize;
+                o.copy_from_slice(&px[i..i + o.len()]);
+            }
+            None => row(y, x0, o, &mut last.borrow_mut()),
         };
         if st && self.gs.fill.pat.is_some() {
             // Plantilla rellena con patrón: la imagen es la máscara.
@@ -2324,7 +2368,7 @@ impl<'a> Render<'a> {
     }
 
     // ---------- Estado ----------
-    fn set_color(&mut self, stroke: bool, cs: Rc<Cs>, c: &[f64], pat: Option<(Obj, u32)>) {
+    fn set_color(&mut self, stroke: bool, cs: Arc<Cs>, c: &[f64], pat: Option<(Obj, u32)>) {
         if self.nocolor {
             return;
         }
@@ -2417,7 +2461,7 @@ impl<'a> Render<'a> {
         let doc = self.doc;
         let sub = |k: &str| res.map(|r| doc.get(r, k)).and_then(|o| o.dict().cloned()).unwrap_or_default();
         let (xobj, fonts, gstates, spaces, pats, shades) = (sub("XObject"), sub("Font"), sub("ExtGState"), sub("ColorSpace"), sub("Pattern"), sub("Shading"));
-        let mut csmap: HashMap<Name, Option<Rc<Cs>>> = HashMap::default();
+        let mut csmap: HashMap<Name, Option<Arc<Cs>>> = HashMap::default();
         let mut st: Vec<Obj> = Vec::with_capacity(16);
         let mut path: Path = vec![];
         let mut cur = (0., 0.);
@@ -2557,9 +2601,9 @@ impl<'a> Render<'a> {
                     self.rs.unseen = raster::Unseen::NONE;
                 }
                 // --- color ---
-                b"g" | b"G" => self.set_color(op == b"G", Rc::new(Cs::Gray), &[n(0)], None),
-                b"rg" | b"RG" => self.set_color(op == b"RG", Rc::new(Cs::Rgb), &[n(0), n(1), n(2)], None),
-                b"k" | b"K" => self.set_color(op == b"K", Rc::new(Cs::Cmyk), &[n(0), n(1), n(2), n(3)], None),
+                b"g" | b"G" => self.set_color(op == b"G", Arc::new(Cs::Gray), &[n(0)], None),
+                b"rg" | b"RG" => self.set_color(op == b"RG", Arc::new(Cs::Rgb), &[n(0), n(1), n(2)], None),
+                b"k" | b"K" => self.set_color(op == b"K", Arc::new(Cs::Cmyk), &[n(0), n(1), n(2), n(3)], None),
                 b"cs" | b"CS" => {
                     if let Some(Obj::Name(k)) = st.first() {
                         let c = csmap.entry(k.clone()).or_insert_with(|| {
