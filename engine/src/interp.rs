@@ -2421,6 +2421,11 @@ impl<'a> Render<'a> {
                     };
                     if out {
                         r.skip();
+                    } else if st.is_empty() && matches!(k, Mark::Fill(_) | Mark::Sub(..)) {
+                        r.trace(&mut path, &mut cur);
+                        if let Mark::Fill(_) = k {
+                            break;
+                        }
                     }
                 }
             }

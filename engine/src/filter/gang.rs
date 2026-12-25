@@ -110,7 +110,7 @@ fn block(d: &[u8], bit: u64) -> bool {
 }
 /// Descomprime `d`, que empieza en el byte `base` del flujo, desde el bit `from` (o el primer bloque
 /// que haya) hasta el primer bloque que empiece en `stop` o después. `back`: lo que salió justo antes.
-fn open(d: &[u8], base: u64, from: Option<(u64, &[u8])>, stop: u64) -> Part {
+fn open(d: &[u8], base: u64, from: Option<(u64, &[u8])>, stop: u64, spare: Vec<u16>) -> Part {
     let zero = base * 8;
     let end = (d.len() as u64 * 8).min(stop - zero);
     let mut p = Part { start: None, end: 0, sym: vec![], raw: vec![], skip: 0, ok: false, last: false };
@@ -122,7 +122,9 @@ fn open(d: &[u8], base: u64, from: Option<(u64, &[u8])>, stop: u64) -> Part {
         p.skip = back.len();
     } else {
         // Primero con huecos. Se deja en cuanto en los últimos 32 KB no queda ninguno.
-        let mut o: Vec<u16> = Vec::with_capacity(d.len() * 5);
+        let mut o = spare;
+        o.clear();
+        o.reserve(d.len() * 5);
         o.extend((0..WINDOW as u16).map(|i| HOLE | i));
         let (mut w, mut keep, mut clean) = (WINDOW, WINDOW, false);
         let ok = blocks(&mut at(d, bit), 12, &mut o, &mut w, CAP, &mut |_, _| None, &mut |b, o, w| {
@@ -169,9 +171,9 @@ impl Part {
         o
     }
     /// Toda la salida, sin huecos.
-    fn whole(self, back: &[u8]) -> Vec<u8> {
+    fn whole(&mut self, back: &[u8]) -> Vec<u8> {
         if self.holes().is_empty() && self.skip == 0 {
-            return self.raw;
+            return std::mem::take(&mut self.raw);
         }
         let raw = &self.raw[self.skip..];
         let mut o = Vec::with_capacity(self.holes().len() + raw.len());
@@ -189,10 +191,18 @@ fn fill(sym: &[u16], back: &[u8], o: &mut Vec<u8>) {
     let t: &[u8; 1 << 16] = t[..].try_into().unwrap();
     o.extend(sym.iter().map(|v| t[*v as usize]));
 }
-fn work(j: Job) -> Done {
+/// `spare`: memoria de partes ya acabadas.
+fn work(j: Job, spare: &Mutex<Vec<Vec<u16>>>) -> Done {
     match j {
-        Job::Open(k, base, d, from, stop) => Done::Open(k, open(&d, base, from.map(|b| (b, &[][..])), stop)),
-        Job::Fill(k, p, back) => Done::Fill(k, p.whole(&back)),
+        Job::Open(k, base, d, from, stop) => {
+            let old = if from.is_none() { spare.lock().unwrap().pop() } else { None };
+            Done::Open(k, open(&d, base, from.map(|b| (b, &[][..])), stop, old.unwrap_or_default()))
+        }
+        Job::Fill(k, mut p, back) => {
+            let o = p.whole(&back);
+            spare.lock().unwrap().push(std::mem::take(&mut p.sym));
+            Done::Fill(k, o)
+        }
     }
 }
 
@@ -210,15 +220,16 @@ pub fn inflate(len: u64, threads: usize, read: &mut dyn FnMut(u64, &mut [u8]), o
     let (tx, jobs) = mpsc::channel::<Job>();
     let (done, rx) = mpsc::channel::<Done>();
     let jobs = Mutex::new(jobs);
+    let spare = Mutex::new(vec![]);
     // Bit por el que va lo ya ordenado y lo último que ha salido, por si hay que seguir de corrido.
     let mut rest: Option<(u64, Vec<u8>)> = None;
     std::thread::scope(|s| {
         for _ in 0..threads {
-            let (jobs, done) = (&jobs, done.clone());
+            let (jobs, spare, done) = (&jobs, &spare, done.clone());
             s.spawn(move || loop {
                 let j = jobs.lock().unwrap().recv();
                 let Ok(j) = j else { return };
-                if done.send(work(j)).is_err() {
+                if done.send(work(j, spare)).is_err() {
                     return;
                 }
             });
@@ -250,7 +261,7 @@ pub fn inflate(len: u64, threads: usize, read: &mut dyn FnMut(u64, &mut [u8]), o
                 let mut p = opened.pop_front().flatten().unwrap();
                 if p.start != Some(bit) || !p.ok {
                     // No empezaba donde se creía: se repite, ya sabiendo lo de antes.
-                    p = open(&data(set), set as u64 * PART, Some((bit, &back)), stop(set));
+                    p = open(&data(set), set as u64 * PART, Some((bit, &back)), stop(set), vec![]);
                 }
                 if !p.ok {
                     // Datos dañados, bloques enormes o que se expanden sin medida.

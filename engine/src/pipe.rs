@@ -6,7 +6,8 @@
 //! De paso se anota qué ocupa cada relleno y dónde empieza cada renglón suelto: a quien no le toquen
 //! se los salta enteros.
 use crate::doc::Doc;
-use crate::obj::{Lexer, Obj};
+use crate::obj::{is_reg, Lexer, Obj};
+use crate::raster::{Path, Seg};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -21,6 +22,13 @@ const TEXT: usize = 1 << 19;
 // "no es un número", que el lector de números nunca produce.
 const OP: u64 = 0xfffc;
 const INT: u64 = 0xfffd;
+const MOVE: u32 = b'm' as u32;
+const LINE: u32 = b'l' as u32;
+const CURVE: u32 = b'c' as u32;
+const CURVE_V: u32 = b'v' as u32;
+const CURVE_Y: u32 = b'y' as u32;
+const CLOSE: u32 = b'h' as u32;
+const RECT: u32 = b'r' as u32 | (b'e' as u32) << 8;
 /// Cadena, nombre, lista…: posición en `rest`, donde se guarda su texto.
 const REST: u64 = 0xfffe;
 /// Cadena ya descifrada: posición en `rest` de su longitud (cuatro bytes) y su contenido.
@@ -161,8 +169,7 @@ struct Split {
 }
 impl Split {
     fn new(first: bool) -> Split {
-        let out = Chunk { t: Vec::with_capacity(TOKENS), ..Default::default() };
-        Split { out, names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, sub: None, subs: vec![], many: false, show: None, size: [0.; 2], text: false, fills: None, lines: None, run: None, groups: vec![], tint: (0, Tint::Same), block: None }
+        Split { out: Chunk::default(), names: [(0, 0); 8], k: 0, arg: 0, clean: first, fill: None, sub: None, subs: vec![], many: false, show: None, size: [0.; 2], text: false, fills: None, lines: None, run: None, groups: vec![], tint: (0, Tint::Same), block: None }
     }
     fn mark(&mut self, from: usize, to: usize, m: Mark) {
         self.out.marks.push(Entry { from, to, next: 0, m });
@@ -345,7 +352,7 @@ impl Split {
         }
     }
     /// Sigue los subtrazados. `p`: los puntos de la orden, si es de trazado y se entiende.
-    #[inline]
+    #[inline(always)]
     fn follow(&mut self, op: &[u8], p: Option<&[f64]>) {
         let new = |at, p: (f64, f64)| Sub { at, b: [p.0, p.1, p.0, p.1], len: 0., start: p, p, closed: false };
         match (op, p) {
@@ -388,6 +395,76 @@ impl Split {
             }
         }
     }
+    /// Una orden de trazado, con sus puntos si se entienden.
+    #[inline(always)]
+    fn draw(&mut self, op: &[u8], pts: Option<([f64; 6], usize)>) {
+        self.follow(op, pts.as_ref().map(|p| &p.0[..2 * p.1]));
+        if self.clean && matches!(op, b"m" | b"re") {
+            self.fill = Some((self.arg, NOWHERE));
+        }
+        self.clean = false;
+        match (&mut self.fill, pts) {
+            (Some((_, b)), Some((p, n))) => {
+                for p in p.chunks_exact(2).take(n) {
+                    *b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+                }
+            }
+            _ => self.fill = None,
+        }
+    }
+    /// Lee de `b`, desde `p`, los números y órdenes de trazado corrientes, que son casi todo en un plano
+    /// enorme. Se para en lo primero que no lo sea y devuelve dónde.
+    fn fast(&mut self, b: &[u8], mut p: usize) -> usize {
+        let mut a = [0f64; 6];
+        let mut n = 0;
+        for i in self.arg..self.out.t.len() {
+            match self.num(self.out.t[i]) {
+                Some(v) if n < 6 => a[n] = v,
+                _ => return p,
+            }
+            n += 1;
+        }
+        // Con holgura para mirar unos cuantos signos sin preguntar.
+        while p + 64 < b.len() && self.out.t.len() < TOKENS * 4 {
+            let c = b[p];
+            if matches!(c, b' ' | b'\n' | b'\r' | b'\t') {
+                p += 1;
+                continue;
+            }
+            if c <= b'9' {
+                let Some((to, v, t)) = number(b, p) else { return p };
+                if n == 6 {
+                    return p;
+                }
+                self.out.t.push(t);
+                a[n] = v;
+                (p, n) = (to, n + 1);
+                continue;
+            }
+            let len = if c == b'r' { 2 } else { 1 };
+            if is_reg(b[p + len]) {
+                return p;
+            }
+            match (c, n) {
+                (b'm', 2) => self.draw(b"m", Some((a, 1))),
+                (b'l', 2) => self.draw(b"l", Some((a, 1))),
+                (b'c', 6) => self.draw(b"c", Some((a, 3))),
+                (b'v', 4) => self.draw(b"v", Some((a, 2))),
+                (b'y', 4) => self.draw(b"y", Some((a, 2))),
+                (b'h', 0) => self.draw(b"h", Some((a, 0))),
+                (b'r', 4) if b[p + 1] == b'e' => {
+                    (a[2], a[3]) = (a[0] + a[2], a[1] + a[3]);
+                    self.draw(b"re", Some((a, 2)))
+                }
+                _ => return p,
+            }
+            self.show = None;
+            self.out.t.push(OP << 48 | c as u64 | if len > 1 { (b'e' as u64) << 8 } else { 0 });
+            self.arg = self.out.t.len();
+            (p, n) = (p + len, 0);
+        }
+        p
+    }
     #[inline]
     fn note(&mut self, op: &[u8]) {
         let end = self.out.t.len();
@@ -401,22 +478,11 @@ impl Split {
             b"h" => none.then_some(([0.; 6], 0)),
             _ => None,
         };
-        self.follow(op, pts.as_ref().map(|p| &p.0[..2 * p.1]));
+        if !matches!(op, b"m" | b"l" | b"v" | b"y" | b"re" | b"c" | b"h") {
+            self.follow(op, None);
+        }
         match op {
-            b"m" | b"l" | b"v" | b"y" | b"re" | b"c" | b"h" => {
-                if self.clean && matches!(op, b"m" | b"re") {
-                    self.fill = Some((self.arg, [f64::MAX, f64::MAX, f64::MIN, f64::MIN]));
-                }
-                self.clean = false;
-                match (&mut self.fill, pts) {
-                    (Some((_, b)), Some((p, n))) => {
-                        for p in p.chunks_exact(2).take(n) {
-                            *b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
-                        }
-                    }
-                    _ => self.fill = None,
-                }
-            }
+            b"m" | b"l" | b"v" | b"y" | b"re" | b"c" | b"h" => self.draw(op, pts),
             b"f" | b"F" | b"f*" => {
                 if let (Some((at, b)), true) = (self.fill.take(), none) {
                     self.mark(at, end + 1, Mark::Fill(b));
@@ -474,6 +540,52 @@ impl Split {
             _ => None,
         };
     }
+}
+/// El número que empieza en `p`: dónde acaba, cuánto vale y el elemento que lo guarda. Solo los que
+/// `Lexer` lee por la vía rápida, y con sus mismas cuentas. Tiene que haber 40 bytes por delante.
+#[inline(always)]
+fn number(b: &[u8], p: usize) -> Option<(usize, f64, u64)> {
+    const TEN: [f64; 16] = [1., 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+    // Las cifras seguidas que hay en `i`, de ocho en ocho: su valor y cuántas son.
+    let digits = |i: usize| {
+        let t = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) ^ 0x3030303030303030;
+        let k = ((t.wrapping_add(0x7676767676767676) | t) & 0x8080808080808080).trailing_zeros() as usize / 8;
+        if k == 8 {
+            let (mut v, mut k) = (0u64, 0);
+            while k < 16 && b[i + k].is_ascii_digit() {
+                v = v * 10 + (b[i + k] - b'0') as u64;
+                k += 1;
+            }
+            return (v, k);
+        }
+        // Las de más peso, en los bytes bajos: se suman por parejas.
+        let v = t << (56 - 8 * k) << 8;
+        let v = (v.wrapping_mul(10).wrapping_add(v >> 8)) & 0x00ff00ff00ff00ff;
+        let v = (v.wrapping_mul(100).wrapping_add(v >> 16)) & 0x0000ffff0000ffff;
+        (v.wrapping_mul(10000).wrapping_add(v >> 32) & 0xffffffff, k)
+    };
+    let neg = b[p] == b'-';
+    let i = p + (neg || b[p] == b'+') as usize;
+    let (v, n) = digits(i);
+    let i = i + n;
+    if n > 15 {
+        return None;
+    }
+    if b[i] == b'.' {
+        let (f, m) = digits(i + 1);
+        let i = i + 1 + m;
+        if m > 15 || matches!(b[i], b'.' | b'-') {
+            return None;
+        }
+        let r = v as f64 + f as f64 / TEN[m];
+        let r = if neg { -r } else { r };
+        return Some((i, r, r.to_bits()));
+    }
+    if n == 0 || b[i] == b'-' {
+        return None;
+    }
+    let v = if neg { -(v as i64) } else { v as i64 };
+    (v.unsigned_abs() < 1 << 47).then_some((i, v as f64, INT << 48 | v as u64 & LOW))
 }
 /// ¿Hay algún signo que pueda cambiar algo, o ser el principio de una palabra que lo cambie? Está
 /// escrito sin saltos para que mire muchos a la vez.
@@ -590,6 +702,8 @@ struct State {
     done: usize,
     readers: usize,
     end: bool,
+    /// Trozos ya leídos, para volver a llenarlos.
+    spare: Vec<Chunk>,
     /// Hay algo que no se puede pasar por aquí (imágenes en línea): hay que pintar del modo normal.
     unfit: bool,
 }
@@ -635,20 +749,33 @@ impl Pipe {
         self.cv.notify_all();
         !stop
     }
+    fn blank(&self) -> Chunk {
+        let old = self.s.lock().unwrap().spare.pop();
+        old.unwrap_or_else(|| Chunk { t: Vec::with_capacity(TOKENS * 2), ..Default::default() })
+    }
     /// Separa la pieza `n`. False si no hay que seguir.
     fn piece(&self, n: usize, text: &[u8]) -> bool {
         let mut w = Split::new(n == 0);
+        w.out = self.blank();
         let mut l = Lexer::new(text, 0);
         l.content = true;
         loop {
+            l.p = w.fast(text, l.p);
+            // Sin blancos delante, el mismo nombre sale siempre igual.
+            while matches!(text.get(l.p), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+                l.p += 1;
+            }
             let start = l.p;
             let Some(o) = l.obj() else { break };
             if !w.push(&o, &text[start..l.p]) {
                 self.close(true);
                 return false;
             }
-            if w.out.t.len() >= TOKENS * 4 && !self.send(n, w.take(), false, false) {
-                return false;
+            if w.out.t.len() >= TOKENS * 4 {
+                if !self.send(n, w.take(), false, false) {
+                    return false;
+                }
+                w.out = self.blank();
             }
         }
         // Datos dañados a medias: ahí se para también el lector directo.
@@ -666,7 +793,7 @@ impl Pipe {
             }
         }
         let hands = std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(3).min(6);
-        let (tx, jobs) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(hands);
+        let (tx, jobs) = std::sync::mpsc::sync_channel::<(usize, Arc<Vec<u8>>, std::ops::Range<usize>)>(hands);
         let jobs = Mutex::new(jobs);
         std::thread::scope(|s| {
             for _ in 0..hands {
@@ -674,8 +801,8 @@ impl Pipe {
                     let _c = Close(self);
                     loop {
                         let job = jobs.lock().unwrap().recv();
-                        let Ok((n, text)) = job else { return };
-                        if !self.piece(n, &text) {
+                        let Ok((n, text, r)) = job else { return };
+                        if !self.piece(n, &text[r]) {
                             // Lo que quede por leer ya no le sirve a nadie, pero hay que recogerlo.
                             while jobs.lock().unwrap().recv().is_ok() {}
                             return;
@@ -684,34 +811,60 @@ impl Pipe {
                 });
             }
             let _c = Close(self);
-            let (mut text, mut n) = (vec![], 0);
+            // Lo que ha quedado sin enviar del trozo anterior.
+            let (mut rest, mut n) = (vec![], 0);
             let mut cut = Cutter::default();
             let mut fine = true;
+            let mut send = |t: &Arc<Vec<u8>>, r| {
+                n += 1;
+                !self.s.lock().unwrap().end && tx.send((n - 1, t.clone(), r)).is_ok()
+            };
             for b in rx {
-                if text.is_empty() {
-                    text = b;
-                } else {
-                    text.extend_from_slice(&b);
-                }
                 // Lo ya enviado de `text`.
                 let mut from = 0;
+                let mut text = b;
+                if !rest.is_empty() {
+                    // Los trozos grandes no se copian: solo el principio, para completar lo que quedaba.
+                    let (old, big) = (rest.len(), text.len() > 2 * TEXT && rest.len() < TEXT);
+                    rest.extend_from_slice(if big { &text[..TEXT] } else { &text });
+                    if big && fine {
+                        fine = cut.scan(&rest, TEXT);
+                    }
+                    if big && fine && cut.cut >= old {
+                        if !send(&Arc::new(std::mem::take(&mut rest)), 0..cut.cut) {
+                            return;
+                        }
+                        (cut.p, from) = (cut.p - old, cut.cut - old);
+                        cut.cut = from;
+                    } else {
+                        if big {
+                            rest.extend_from_slice(&text[TEXT..]);
+                        }
+                        text = std::mem::take(&mut rest);
+                    }
+                }
+                let text = Arc::new(text);
                 while fine && cut.p + 8 < text.len() {
                     let to = (from + TEXT).max(cut.p + 1);
                     fine = cut.scan(&text, to);
                     if fine && cut.p >= to && cut.cut > from {
-                        let piece = text[from..cut.cut].to_vec();
-                        from = cut.cut;
-                        if self.s.lock().unwrap().end || tx.send((n, piece)).is_err() {
+                        if !send(&text, from..cut.cut) {
                             return;
                         }
-                        n += 1;
+                        from = cut.cut;
                     }
                 }
-                text.drain(..from);
+                // Si no se ha enviado nada, se sigue con el mismo, sin copiarlo.
+                rest = match Arc::try_unwrap(text) {
+                    Ok(t) if from == 0 => t,
+                    Ok(t) => t[from..].to_vec(),
+                    Err(t) => t[from..].to_vec(),
+                };
                 cut.p -= from;
                 cut.cut = cut.cut.saturating_sub(from);
             }
-            let _ = tx.send((n, text));
+            let all = 0..rest.len();
+            let _ = tx.send((n, Arc::new(rest), all));
             drop(tx);
         });
         self.close(false);
@@ -760,6 +913,40 @@ impl Reader {
         self.mk += 1;
         self.at = c.get(self.mk).map_or(usize::MAX, |m| m.from);
         Some(m)
+    }
+    /// Añade a `path` lo que anunciaba la última marca, que es de una sola figura, sin la orden de
+    /// pintarla. `cur` es el punto actual.
+    pub fn trace(&mut self, path: &mut Path, cur: &mut (f64, f64)) {
+        let Some(c) = &self.cur else { return };
+        let (mut a, mut n) = ([0f64; 6], 0);
+        for &v in &c.t[self.k..c.marks[self.mk - 1].to] {
+            match v >> 48 {
+                INT => a[n.min(5)] = (((v << 16) as i64) >> 16) as f64,
+                OP => {
+                    let to = (a[n.saturating_sub(2)], a[n.saturating_sub(1)]);
+                    match (v & LOW) as u32 {
+                        LINE => path.push(Seg::L(to.0, to.1)),
+                        MOVE => path.push(Seg::M(to.0, to.1)),
+                        CURVE => path.push(Seg::C(a[0], a[1], a[2], a[3], a[4], a[5])),
+                        CURVE_V => path.push(Seg::C(cur.0, cur.1, a[0], a[1], a[2], a[3])),
+                        CURVE_Y => path.push(Seg::C(a[0], a[1], a[2], a[3], a[2], a[3])),
+                        CLOSE => path.push(Seg::Z),
+                        RECT => path.push(Seg::R(a[0], a[1], a[2], a[3])),
+                        _ => return,
+                    }
+                    *cur = match (v & LOW) as u32 {
+                        RECT => (a[0], a[1]),
+                        CLOSE => path.iter().rev().find_map(|s| if let Seg::M(x, y) = s { Some((*x, *y)) } else { None }).unwrap_or(*cur),
+                        _ => to,
+                    };
+                    self.k += n + 1;
+                    n = 0;
+                    continue;
+                }
+                _ => a[n.min(5)] = f64::from_bits(v),
+            }
+            n += 1;
+        }
     }
     /// Se salta entero lo que anunciaba la última marca.
     pub fn skip(&mut self) {
@@ -844,8 +1031,13 @@ impl Reader {
             c.1 -= 1;
         }
         while s.live.front().is_some_and(|c| c.1 == 0) {
-            s.live.pop_front();
             s.first += 1;
+            if let Some(mut c) = s.live.pop_front().and_then(|c| Arc::try_unwrap(c.0).ok()).filter(|_| s.spare.len() < AHEAD) {
+                c.t.clear();
+                c.rest.clear();
+                c.marks.clear();
+                s.spare.push(c);
+            }
         }
     }
 }
@@ -945,5 +1137,44 @@ mod tests {
         let text = |tf: &str| (0..64).map(|i| format!("BT {tf} 1 0 0 1 5 {i} Tm (ab) Tj ET ")).collect::<String>();
         assert!(matches!(packs(&text("/F 2 Tf"))[..], [Mark::Shows(Lines { b: [5., _, 5., 62.], turned: false, .. })]));
         assert!(packs(&text("/F 2 Tf 1 Ts")).is_empty());
+    }
+    /// La vía rápida da los mismos elementos que el lector normal, hasta el último bit.
+    #[test]
+    fn numeros() {
+        let mut s = 5u32;
+        let mut r = |n: usize| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as usize % n
+        };
+        let mut read = 0;
+        for i in 0..200_000 {
+            let mut t: Vec<u8> = vec![];
+            for _ in 0..r(4) + if i % 2 == 0 { 0 } else { 14 } {
+                t.push(b"0123456789"[r(10)]);
+            }
+            if r(3) > 0 {
+                t.push(b'.');
+                (0..r(if i % 5 == 0 { 18 } else { 9 })).for_each(|_| t.push(b"0123456789"[r(10)]));
+            }
+            if r(3) == 0 {
+                t.insert(0, b"-+"[r(2)]);
+            }
+            if r(20) == 0 {
+                let at = r(t.len() + 1);
+                t.insert(at, b"-.+ ex(/"[r(8)]);
+            }
+            t.push(b" \n/(m-.["[r(8)]);
+            t.extend([b' '; 64]);
+            let Some((to, v, raw)) = number(&t, 0) else { continue };
+            read += 1;
+            let mut l = Lexer::new(&t, 0);
+            l.content = true;
+            let o = l.obj().unwrap();
+            let mut w = Split::new(true);
+            w.push(&o, &[]);
+            let t = String::from_utf8_lossy(&t);
+            assert_eq!((l.p, o.num().unwrap().to_bits(), w.out.t[0]), (to, v.to_bits(), raw), "{t}");
+        }
+        assert!(read > 100_000, "{read}");
     }
 }
