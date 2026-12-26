@@ -1328,6 +1328,10 @@ impl<'a> Render<'a> {
         let (cw, ch) = ((xs * sx).abs(), (ys * sy).abs());
         let nested = || res.as_deref().is_some_and(|r| self.doc.get(r, "Pattern").dict().is_some_and(|d| !d.0.is_empty()));
         let fine = cw.min(ch) < 16. && (cw.min(ch) < 4. || nested());
+        // Lo mismo, medido en la página aunque esto se esté pintando ampliado: ahí engordar las líneas
+        // finas de cada celda oscurecería el conjunto.
+        let page = cw.min(ch) / self.rs.pixel.max(1.);
+        let tiny = fine || page < 16. && (page < 4. || nested());
         let direct = n <= 9 && !fine || cw * ch > 4e6;
         let nc = std::mem::replace(&mut self.nocolor, !colored);
         self.depth += 1;
@@ -1364,18 +1368,22 @@ impl<'a> Render<'a> {
             // Un mosaico dentro de otro ya ampliado no se amplía otra vez.
             let more = if self.rs.pixel > 0. { 4. / self.rs.pixel } else { 1. };
             let k = if turned { more.min((4e6 / (cw * ch)).sqrt()).clamp(1., 4.) } else { 1. };
-            let up = |c: f64| if fine { (64. / c).ceil().max(1.) * c } else { c * k };
+            // En las que se promedian da igual que la celda salga algo mayor: con un número redondo de
+            // píxeles, y empezando en la esquina de su caja, los bordes y las mitades caen entre dos
+            // píxeles, y donde dos piezas se tocan no se transparenta el fondo.
+            let up = |c: f64| if fine { (c / 64.).ceil().max(1.) * 64. } else if turned { (c * k / 8.).ceil() * 8. } else { c * k };
             let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
+            let (cx, cy) = if fine || turned { (bb[0], bb[1]) } else { (0., 0.) };
+            let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, -cx * w as f64 / xs, -cy * h as f64 / ys]);
             let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
             let hit = if s.id.0 > 0 { self.c.cells.borrow().get(&key).cloned() } else { None };
             let cell_of = |me: &mut Self| -> Rc<Cell_> {
             let cell = IRect::new(0, 0, w, h);
-            let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, 0., 0.]);
             let prev = std::mem::replace(&mut me.layer, Layer::new(cell, 0));
             let cov = std::mem::replace(&mut me.cov, vec![0; w as usize + 1]);
             // El BBox puede exceder el paso: pintar también los vecinos.
-            let (a0, a1) = ((bb[0] / xs).floor() as i64, (bb[2] / xs).ceil() as i64 - 1);
-            let (b0, b1) = ((bb[1] / ys).floor() as i64, (bb[3] / ys).ceil() as i64 - 1);
+            let (a0, a1) = (((bb[0] - cx) / xs).floor() as i64, ((bb[2] - cx) / xs).ceil() as i64 - 1);
+            let (b0, b1) = (((bb[1] - cy) / ys).floor() as i64, ((bb[3] - cy) / ys).ceil() as i64 - 1);
             // El dibujo puede estar en cualquier parte de una celda de muchos pasos: se miran todos,
             // salvo que sean una barbaridad.
             let far = if (a1 - a0 + 1).saturating_mul(b1 - b0 + 1) <= 1024 { 1024 } else { 16 };
@@ -1399,7 +1407,7 @@ impl<'a> Render<'a> {
                 Some(l) => l,
                 None => {
                     let ex = self.rs.pixel;
-                    self.rs.pixel *= if fine { 0. } else { k };
+                    self.rs.pixel *= if tiny { 0. } else { k };
                     let shape = std::mem::replace(&mut self.shape, false);
                     let l = cell_of(self);
                     self.shape = shape;
@@ -1412,7 +1420,6 @@ impl<'a> Render<'a> {
                 }
             };
             self.gs = old;
-            let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, 0., 0.]);
             let q = inv.then(&to);
             let f = |y: i32, x0: i32, o: &mut [u32]| {
                 let (wf, hf) = (w as f64, h as f64);
