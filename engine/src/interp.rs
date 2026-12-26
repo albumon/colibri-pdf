@@ -1275,10 +1275,16 @@ impl<'a> Render<'a> {
                 if let Some((c, cs)) = bg {
                     let c = cs.rgb(&c);
                     let c = if self.night { night(c) } else { c };
-                    self.paint(false, Source::Solid(pack(c[0] as u32, c[1] as u32, c[2] as u32, 255)), alpha);
-                    self.full();
+                    let c = pack(c[0] as u32, c[1] as u32, c[2] as u32, 255);
+                    // De una vez: en dos pasadas, el fondo asomaría en los bordes de lo que se rellena.
+                    let g = |y: i32, x: i32, o: &mut [u32]| {
+                        f(y, x, o);
+                        o.iter_mut().filter(|p| **p >> 24 < 255).for_each(|p| *p += mul(c, 255 - (*p >> 24)));
+                    };
+                    self.paint(false, Source::Row(&g), alpha);
+                } else {
+                    self.paint(false, Source::Row(&*f), alpha);
                 }
-                self.paint(false, Source::Row(&*f), alpha);
             }
         } else if let Obj::Stream(s) = pat {
             self.tiling(s, id, rgb, &pm, area, alpha);
