@@ -1,5 +1,5 @@
 mod comun;
-use comun::draw;
+use comun::{draw, near};
 
 /// Un degradado cuya función no va de la posición a los componentes del color no se pinta.
 #[test]
@@ -31,4 +31,17 @@ fn circulares_de_varios_en_varios() {
             assert!(a.iter().any(|p| *p != [255; 3]));
         }
     }
+}
+
+/// El fondo de un degradado (`/Background`) solo se ve donde el degradado no llega: no asoma por el borde
+/// de la figura que se rellena.
+#[test]
+fn el_fondo_no_asoma_por_los_bordes() {
+    let f = "/FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[1 0 0]/N 1";
+    let sh = "/ShadingType 2/ColorSpace/DeviceRGB/Function 5 0 R/Coords[0 0 20 0]/Background[0 1 0]";
+    let p = draw(40, 20, "/Pattern cs /P scn 10.5 4 20 12 re f", &format!("/Pattern<</P<</PatternType 2/Shading<<{sh}>>>>>>"), &[(f, b"")]);
+    let at = |x: usize| p[10 * 40 + x];
+    assert_eq!((at(5), at(15), at(25), at(35)), ([255; 3], [255, 0, 0], [0, 255, 0], [255; 3]));
+    // Medio píxel de rojo y medio de blanco, sin verde de más; al otro lado, medio de verde.
+    assert!(near(at(10), [255, 128, 128], 2) && near(at(30), [128, 255, 128], 2), "{:?} {:?}", at(10), at(30));
 }
