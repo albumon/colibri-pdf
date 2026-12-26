@@ -1,6 +1,6 @@
 # Colibrí
 
-Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 990 KB que funciona sin conexión y sin servidor.
+Lector de PDF con motor propio. El motor está escrito en Rust sin ninguna dependencia y se compila a WebAssembly y a un binario nativo. El visor es un único archivo HTML de unos 1,4 MB que funciona sin conexión y sin servidor.
 
 ## Usarlo
 
@@ -44,6 +44,27 @@ De dónde sale la velocidad:
 - Las funciones PostScript se compilan a código de registros que evalúa 64 puntos a la vez.
 - Los grupos y mosaicos que se repiten a tamaño diminuto se pintan una vez y se reutilizan.
 - La lista de trabajo se recalcula en cada paso. Lo que deja de verse no se pinta.
+
+## Novedades de la 1.3.0
+
+Texto:
+
+- Los superíndices ¹, ² y ³ y las ligaduras fi y fl se dibujan, se buscan y se copian bien en todas las fuentes. En muchas faltaban: «m²» salía como «m».
+- Los textos chinos, japoneses y coreanos que solo dicen qué tabla de letras usan se leen con las tablas de Adobe, que van dentro. De ahí viene casi todo lo que crece el archivo.
+- Las letras hechas de pocos puntos, las versalitas de fuentes de expertos, algunas fuentes TrueType asiáticas y las fuentes con tablas mal escritas salen como deben.
+
+Dibujo:
+
+- Los colores CMYK usan un perfil de imprenta de verdad, y los perfiles ICC que trae el documento se respetan.
+- Las líneas mucho más finas que un píxel se oscurecen en proporción a su grosor.
+- Los mosaicos dentro de mosaicos no dejan ver el fondo entre piezas.
+- El papel ya no cuenta en las mezclas de la página, y el color de fondo de los degradados no asoma por los bordes.
+- Una imagen incrustada en el contenido ya no puede comerse el resto de la página.
+
+Velocidad, en la versión nativa y frente a la 1.2.3:
+
+- Ampliar una página a 4000 píxeles tarda casi la tercera parte, y abrir un documento, un 30 % menos (muestra de los mil PDF públicos que usa pdf-arena). Lo que más gana son las fotos, las capas transparentes y los escaneos grandes.
+- Un plano de 127 MB pasa de 4,8 a 2,4 s y usa un 30 % menos de memoria.
 
 ## Novedades de la 1.2.3
 
