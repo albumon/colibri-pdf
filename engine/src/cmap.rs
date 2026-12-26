@@ -292,6 +292,16 @@ impl CMap {
         }
         None
     }
+    /// Para codificar: algunos generadores escriben los CID con las órdenes de Unicode (`bfchar`, `bfrange`).
+    pub fn encoding(doc: &Doc, o: &Obj) -> CMap {
+        let mut m = Self::load(doc, o);
+        if !m.known && !m.identity && m.ranges.is_empty() && m.one.is_empty() {
+            m.one = m.bf.iter().filter_map(|(c, s)| Some((*c, s.encode_utf16().next()? as u32))).collect();
+            m.ranges = m.bfr.iter().filter_map(|(a, b, v)| Some((*a, *b, *v.last()? as u32))).collect();
+            m.ranges.sort_unstable();
+        }
+        m
+    }
     pub fn has_uni(&self) -> bool {
         !self.bf.is_empty() || !self.bfr.is_empty()
     }
