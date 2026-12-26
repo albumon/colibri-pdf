@@ -1,5 +1,5 @@
 mod comun;
-use comun::draw;
+use comun::{draw, near};
 
 /// Al reducir una imagen, cada píxel es la media exacta de la zona que cubre, aunque la imagen no
 /// empiece en un píxel entero.
@@ -79,5 +79,17 @@ fn al_vuelo_igual_que_entera() {
         let d = format!("/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace{cs}");
         let go = |d: &str, s: &[u8]| draw(300, 240, "q 300 0 0 240 0 0 cm /I Do Q", "/XObject<</I 5 0 R>>", &[(d, s)]);
         assert!(go(&d, &px) == go(&format!("{d}/Filter/ASCIIHexDecode"), &hex), "{cs}");
+    }
+}
+
+/// Lo que sigue a una imagen en línea no se pierde aunque detrás de `EI` haya bytes nulos, que valen
+/// como espacios.
+#[test]
+fn tras_ei_puede_haber_nulos() {
+    for (d, px) in [("/BPC 8/CS/G", "\u{1}\u{2}\u{3}\u{4}"), ("/BPC 8/CS/G/F/AHx", "01020304>")] {
+        let c = format!("q 10 0 0 10 0 0 cm BI /W 2/H 2{d} ID {px}\r\nEI \0Q \0\n0 0 1 rg 20 20 20 20 re f");
+        let p = draw(60, 60, &c, "", &[]);
+        assert!(near(p[55 * 60 + 5], [3; 3], 2), "{d}");
+        assert_eq!((p[30 * 60 + 30], p[5 * 60 + 5]), ([0, 0, 255], [255; 3]), "{d}");
     }
 }
