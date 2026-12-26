@@ -2864,7 +2864,8 @@ impl<'a> Render<'a> {
     /// Fin de una imagen en línea: (fin de datos, posición tras EI).
     fn inline_end(&self, b: &[u8], s: usize, d: &Dict, res: Option<&Dict>) -> (usize, usize) {
         let mut from = s;
-        if self.doc.get2(d, "Filter", "F").is_null() {
+        let raw = self.doc.get2(d, "Filter", "F").is_null();
+        if raw {
             let g = |a: &str, c: &str| self.doc.get2(d, a, c).int().unwrap_or(0).max(0) as usize;
             let mask = matches!(self.doc.get2(d, "ImageMask", "IM"), Obj::Bool(true));
             let nc = if mask { 1 } else { Cs::load(self.doc, &self.doc.get2(d, "ColorSpace", "CS"), res).map_or(1, |c| c.n()) };
@@ -2872,18 +2873,22 @@ impl<'a> Render<'a> {
             from = (s + (g("Width", "W") * nc * bpc).div_ceil(8) * g("Height", "H")).min(b.len());
         }
         let mut i = from;
+        let mut doubt = None;
         while i + 1 < b.len() {
             if b[i] == b'E' && b[i + 1] == b'I' && (i == s || is_ws(b[i - 1]) || i == from) && b.get(i + 2).is_none_or(|c| is_ws(*c)) {
-                // Lo que sigue debe parecer contenido, no datos binarios.
+                let e = if i > s && is_ws(b[i - 1]) && i - 1 >= from { i - 1 } else { i };
+                // Lo que sigue debe parecer contenido, no datos binarios, salvo que esté justo donde se
+                // sabe que acaban.
                 let t = &b[i + 2..(i + 14).min(b.len())];
-                if t.iter().all(|c| (32..127).contains(c) || is_ws(*c) && *c != 0) {
-                    let e = if i > s && is_ws(b[i - 1]) && i - 1 >= from { i - 1 } else { i };
+                if raw && i <= from + 2 || t.iter().all(|c| (32..127).contains(c) || is_ws(*c) && *c != 0) {
                     return (e, i + 2);
                 }
+                doubt = doubt.or(Some((e, i + 2)));
             }
             i += 1;
         }
-        (b.len(), b.len())
+        // Antes que perder el resto de la página, el primero que podía serlo.
+        doubt.unwrap_or((b.len(), b.len()))
     }
 }
 
