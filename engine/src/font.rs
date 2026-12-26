@@ -144,8 +144,9 @@ impl Font {
             inks: Default::default(),
             wide: Cell::new(f64::NAN),
         };
-        if let o @ Obj::Stream(_) = doc.get(d, "ToUnicode") {
-            f.touni = CMap::load(doc, &o);
+        let touni = doc.get(d, "ToUnicode");
+        if let Obj::Stream(_) = touni {
+            f.touni = CMap::load(doc, &touni);
         }
         // Programa incrustado
         for k in ["FontFile3", "FontFile2", "FontFile"] {
@@ -176,7 +177,10 @@ impl Font {
         }
         if composite {
             let e = doc.get(d, "Encoding");
-            f.cmap = CMap::load(doc, &e);
+            f.cmap = CMap::encoding(doc, &e);
+            // ToUnicode debería ser un flujo, pero hay quien pone el nombre de la identidad: los códigos ya son
+            // Unicode. Con la letra incrustada se sabe por ella.
+            f.cmap.unicode |= f.fallback && touni.name().is_some_and(|n| n.starts_with("Identity"));
             f.vertical = f.cmap.vertical;
             if let Obj::Stream(s) = doc.get(fd, "CIDToGIDMap") {
                 f.cidgid = Some(doc.data(&s));
