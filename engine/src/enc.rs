@@ -64,3 +64,22 @@ pub fn name_uni(n: &str) -> Option<u32> {
 pub fn uni_name(u: u32) -> Option<&'static str> {
     t().rev.get(&u).copied()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// De 161 a 255, los códigos de WinAnsi son los de Unicode, sin huecos (173 es un guion).
+    #[test]
+    fn winansi_sin_huecos() {
+        for c in (161..256).filter(|c| *c != 173) {
+            assert_eq!(name_uni(t().win[c]), Some(c as u32), "{c}: {:?}", t().win[c]);
+        }
+    }
+    /// En MacRoman solo falta la manzana, que no tiene nombre en la norma.
+    #[test]
+    fn macroman_sin_huecos() {
+        let none: Vec<_> = (32..256).filter(|c| t().mac[*c].is_empty()).collect();
+        assert_eq!(none, [127, 240]);
+        assert_eq!(t().mac[222..224], ["fi", "fl"]);
+    }
+}
