@@ -11,6 +11,9 @@ pub struct Tables {
     pub macglyphs: Vec<&'static str>,
     pub symbol: Vec<&'static str>,
     pub zapf: Vec<&'static str>,
+    /// Codificaciones de expertos (versalitas, ligaduras, cifras antiguas): la de CFF y la de PDF.
+    pub expenc: Vec<&'static str>,
+    pub macexp: Vec<&'static str>,
     agl: HashMap<&'static str, u32>,
     rev: HashMap<u32, &'static str>,
 }
@@ -26,6 +29,7 @@ fn load() -> Tables {
     let mut row = || -> Vec<&'static str> { l.next().unwrap().split(' ').map(|s| if s == "-" { "" } else { s }).collect() };
     let (std, win, mac, cff, expert, expsub, macglyphs, symbol, zapf) = (row(), row(), row(), row(), row(), row(), row(), row(), row());
     let a = row();
+    let (expenc, macexp) = (row(), row());
     let agl: HashMap<_, _> = a.chunks_exact(2).map(|c| (c[0], u32::from_str_radix(c[1], 16).unwrap())).collect();
     let mut rev = HashMap::new();
     for c in a.chunks_exact(2) {
@@ -38,7 +42,7 @@ fn load() -> Tables {
             }
         }
     }
-    Tables { std, win, mac, cff, expert, expsub, macglyphs, symbol, zapf, agl, rev }
+    Tables { std, win, mac, cff, expert, expsub, macglyphs, symbol, zapf, expenc, macexp, agl, rev }
 }
 
 /// Unicode de un nombre de glifo (AGL, uniXXXX, uXXXXX, sufijos).
