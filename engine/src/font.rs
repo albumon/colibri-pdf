@@ -245,6 +245,7 @@ impl Font {
             Some("WinAnsiEncoding") => Some(&t.win),
             Some("MacRomanEncoding") => Some(&t.mac),
             Some("StandardEncoding") => Some(&t.std),
+            Some("MacExpertEncoding") => Some(&t.macexp),
             _ => None,
         };
         f.tt_enc.0 = table.is_some();

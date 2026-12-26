@@ -226,11 +226,12 @@ impl Cff {
             };
             names.entry(nm).or_insert(i as u16);
         }
-        let std: Vec<u16> = t.std.iter().map(|s| if s.is_empty() { 0 } else { names.get(*s).copied().unwrap_or(0) }).collect();
+        let gids = |e: &[&str]| -> Vec<u16> { e.iter().map(|s| if s.is_empty() { 0 } else { names.get(*s).copied().unwrap_or(0) }).collect() };
+        let std = gids(&t.std);
         let mut encv = vec![0u16; 256];
         match off(16).unwrap_or(0) {
             0 => encv.copy_from_slice(&std),
-            1 => {}
+            1 => encv.copy_from_slice(&gids(&t.expenc)),
             p if !is_cid => {
                 let f = b.get(p).copied().unwrap_or(0);
                 let cnt = b.get(p + 1).copied().unwrap_or(0) as usize;
@@ -546,5 +547,27 @@ impl Cs<'_> {
                 self.st.push(r);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Con la codificación de expertos de la norma, cada código da su letra: el 33 es `exclamsmall`.
+    #[test]
+    fn codificacion_de_expertos() {
+        let mut b = vec![1, 0, 4, 1, 0, 1, 1, 1, 2, b'A'];
+        // Juego de caracteres 1, codificación 1 y los contornos en el byte 27.
+        b.extend([0, 1, 1, 1, 9, 0x8c, 15, 0x8c, 16, 0x1c, 0, 27, 17]);
+        b.extend([0, 0, 0, 0]);
+        b.extend([0, 3, 1, 1, 2, 3, 4, 14, 14, 14]);
+        let f = Cff::parse(b).unwrap();
+        assert_eq!((f.names["space"], f.names["exclamsmall"]), (1, 2));
+        assert_eq!((f.enc[32], f.enc[33], f.enc[34]), (1, 2, 0));
+        let t = enc::t();
+        assert_eq!((t.expenc[0x61], t.expenc[0x57], t.macexp[0x61], t.macexp[0x57]), ("Asmall", "fi", "Asmall", "fi"));
+        // Las dos usan solo letras del juego de expertos.
+        assert!(t.expenc.iter().chain(&t.macexp).all(|n| n.is_empty() || t.expert.contains(n)));
+        assert!([&t.expenc, &t.macexp].iter().all(|e| e.iter().filter(|n| !n.is_empty()).count() == 165));
     }
 }
