@@ -1113,6 +1113,9 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
     if closed && ring(rs, p, m, st, hw, tol) {
         return;
     }
+    // Una línea que solo va y vuelve se pinta una vez, con las uniones de remates: dos veces, sus bordes
+    // contarían doble. Una unión de media vuelta que no es redonda no sobresale nada.
+    let (p, closed, cap) = if closed && p.len() == 3 { (&p[..2], false, (st.join == 1) as _) } else { (p, closed, st.cap) };
     let n = p.len() - 1;
     let dir = |i: usize| {
         let (a, b) = (p[i], p[i + 1]);
@@ -1126,7 +1129,7 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
         let (mut a, mut b) = (p[i], p[i + 1]);
         let d = dir(i);
         if !out(a, b) {
-            if !closed && st.cap == 2 {
+            if !closed && cap == 2 {
                 if i == 0 {
                     a = (a.0 - d.0 * hw, a.1 - d.1 * hw);
                 }
@@ -1160,6 +1163,11 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
             } else if da < -std::f64::consts::PI {
                 da += std::f64::consts::TAU;
             }
+            // Si el trazo vuelve sobre sus pasos, el arco es media vuelta y podría ir por los dos lados: va
+            // por fuera.
+            if dt < 0. && da * s > 0. {
+                da -= std::f64::consts::TAU.copysign(da);
+            }
             let k = (da.abs() / (2. * (1. - (tol / hw).min(0.9)).acos())).ceil().clamp(1., 200.) as usize;
             let mut v = std::mem::take(&mut rs.poly_pts);
             v.clear();
@@ -1186,7 +1194,7 @@ fn outline(rs: &mut Raster, p: &[(f64, f64)], closed: bool, m: &Mat, st: &Stroke
         }
         rs.poly(&[c, a, b].map(|q| m.pt(q.0, q.1)));
     }
-    if !closed && st.cap == 1 {
+    if !closed && cap == 1 {
         for (c, d) in [(p[0], dir(0)), (p[n], dir(n - 1))].iter().enumerate().map(|(i, (c, d))| (*c, if i == 0 { (-d.0, -d.1) } else { *d })) {
             if out(c, c) {
                 continue;
