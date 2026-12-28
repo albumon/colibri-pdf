@@ -39,3 +39,30 @@ fn las_piezas_que_se_tocan_no_dejan_juntura() {
         }
     }
 }
+
+/// Un mismo mosaico usado a dos escalas en la página: la celda grande y la diminuta miden lo mismo en
+/// memoria, pero no se pintan igual, y cada una tiene que salir como si la otra no estuviera.
+#[test]
+fn el_mismo_mosaico_a_dos_escalas() {
+    let form = "/Type/XObject/Subtype/Form/BBox[0 0 40000 40000]/Resources<</Pattern<</P 5 0 R>>>>";
+    let fill: &[u8] = b"/Pattern cs /P scn 0 0 40000 40000 re f";
+    let (s, c) = 30f64.to_radians().sin_cos();
+    // Celda de 64 px sin girar y celda de 16 px girada, que se pinta cuatro veces mayor.
+    for (step, m) in [(64., "1 0 0 1 0 0".to_string()), (16., format!("{c} {s} {} {c} 0 0", -s))] {
+        let h = step / 2.;
+        let pat = format!("/PatternType 1/PaintType 1/TilingType 1/BBox[-{h} -{h} {h} {h}]/XStep {step}/YStep {step}/Matrix[{m}]");
+        let cell = format!("1 0 0 rg -{h} -{h} {h} {step} re f 0 0 1 rg 0 -{h} {h} {step} re f");
+        let big = "q 0 200 400 200 re W n /F Do Q ";
+        let small = format!("q 0 0 400 200 re W n {} 0 0 {0} 0 0 cm /F Do Q ", 2. / step);
+        let go = |page: &str| draw(400, 400, page, "/XObject<</F 6 0 R>>", &[(&pat, cell.as_bytes()), (form, fill)]);
+        let (a, b) = (go(big), go(&small));
+        for page in [format!("{big}{small}"), format!("{small}{big}")] {
+            let p = go(&page);
+            assert!(p[..400 * 200] == a[..400 * 200], "la grande cambia, paso {step}");
+            assert!(p[400 * 200..] == b[400 * 200..], "la diminuta cambia, paso {step}");
+        }
+        assert!(a[..400 * 200].iter().any(|q| q[0] > 250 && q[2] < 5), "sin dibujo, paso {step}");
+        let red = b[400 * 200..].iter().map(|q| q[0]).sum::<i32>() / (400 * 200);
+        assert!((red - 127).abs() < 8, "sin promediar, paso {step}: {red}");
+    }
+}

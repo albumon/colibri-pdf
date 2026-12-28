@@ -284,9 +284,10 @@ const MOSAICS: u32 = if cfg!(target_arch = "wasm32") { 40 } else { 200 };
 /// Lo que un grupo hereda de quien lo dibuja y puede verse en él.
 #[derive(PartialEq, Eq, Hash)]
 struct FKey(u8, u32, u32, [u8; 3], [u8; 3], [u64; 2], u8, bool);
-/// Celda de mosaico: objeto, medidas, color (si no trae el suyo) y modo noche.
+/// Celda de mosaico: objeto, medidas, color (si no trae el suyo), modo noche y cómo se pinta (promediada,
+/// girada y con las líneas finas sin engordar): a otra escala, una celda de las mismas medidas no es la misma.
 #[derive(PartialEq, Eq, Hash)]
-struct CKey(u32, i32, i32, Option<[u8; 3]>, bool);
+struct CKey(u32, i32, i32, Option<[u8; 3]>, bool, [bool; 3]);
 /// Textura y sus reducciones sucesivas a la mitad.
 struct Mips(Vec<Img>);
 impl Mips {
@@ -1381,7 +1382,7 @@ impl<'a> Render<'a> {
             let (w, h) = ((up(cw).round().max(1.)) as i32, (up(ch).round().max(1.)) as i32);
             let (cx, cy) = if fine || turned { (bb[0], bb[1]) } else { (0., 0.) };
             let to = Mat([w as f64 / xs, 0., 0., h as f64 / ys, -cx * w as f64 / xs, -cy * h as f64 / ys]);
-            let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night);
+            let key = CKey(s.id.0, w, h, (!colored).then_some(rgb), self.night, [fine, turned, tiny]);
             let hit = if s.id.0 > 0 { self.c.cells.borrow().get(&key).cloned() } else { None };
             let cell_of = |me: &mut Self| -> Rc<Cell_> {
             let cell = IRect::new(0, 0, w, h);
