@@ -73,3 +73,29 @@ fn las_lineas_apretadas_no_se_oscurecen_de_golpe() {
     let real = 32. * 20. * 0.02 * 255.;
     assert!(ink > real * 0.5 && ink < real * 2.5, "{ink} en vez de {real}");
 }
+
+/// Una línea que se cierra sobre sí misma tiene una unión en cada extremo: con uniones redondas acaba en
+/// dos medias lunas, como la línea abierta con remates redondos, vaya hacia donde vaya.
+#[test]
+fn la_linea_que_vuelve_sobre_si_misma_tiene_dos_puntas_redondas() {
+    for i in 0..24 {
+        let (s, c) = (i as f64 * 0.27).sin_cos();
+        let line = format!("{:.3} {:.3} m {:.3} {:.3} l", 50. - 25. * c, 50. - 25. * s, 50. + 25. * c, 50. + 25. * s);
+        let a = draw(100, 100, &format!("20 w 1 j {line} h S"), "", &[]);
+        let b = draw(100, 100, &format!("20 w 1 J {line} S"), "", &[]);
+        let far = a.iter().zip(&b).map(|(p, q)| (p[0] - q[0]).abs()).max().unwrap();
+        assert!(far < 4, "giro {i}: {far}");
+    }
+}
+
+/// Un trazado que llega a un punto y vuelve por donde vino tiene ahí media luna, no por dentro.
+#[test]
+fn el_pico_de_media_vuelta_es_redondo_por_fuera() {
+    for i in 0..24 {
+        let (s, c) = (i as f64 * 0.27).sin_cos();
+        let at = |t: f64| format!("{:.3} {:.3}", 50. + t * c, 50. + t * s);
+        let p = draw(100, 100, &format!("20 w 1 j {} m {} l {} l S", at(-20.), at(20.), at(-10.)), "", &[]);
+        let tip = p[(50. - 27. * s) as usize * 100 + (50. + 27. * c) as usize];
+        assert!(near(tip, [0; 3], 8), "giro {i}: {tip:?}");
+    }
+}
